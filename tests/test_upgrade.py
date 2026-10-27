@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from disensor import __version__
 from disensor.cli import build_parser
 from disensor.guide import guide_text
 from disensor.init import (
@@ -166,6 +167,74 @@ def test_the_pinned_gate_is_warned_about_when_it_is_older(repo: Path, monkeypatc
     assert "WARNING" in salida and "disensor pin" in salida
 
 
+PINNED_SHA = "693f9f5b" + "0" * 32
+WORKFLOW_REL = str(Path(".github") / "workflows" / "disensor.yml")
+
+
+def test_a_workflow_left_on_the_current_tag_is_pinned_once_there_is_network(repo: Path, monkeypatch, capsys):
+    """init sin red deja el workflow en el tag de esta version. --upgrade lo
+    encontraba, informaba `current` y volvia sin resolver el SHA, asi que la
+    instalacion seguia en el tag con red disponible y sin el aviso que manda
+    a `disensor pin` (#121). Un tag se puede mover; el README exige el SHA.
+    """
+    wf = repo / ".github" / "workflows" / "disensor.yml"
+    wf.parent.mkdir(parents=True)
+    en_tag = f"jobs:\n  gate:\n    steps:\n      - uses: NicolasRocchia/disensor@v{__version__}\n"
+    wf.write_bytes(en_tag.encode("utf-8"))
+
+    # Sin red (la fixture): queda en el tag, y el aviso lo dice y manda a pin.
+    assert correr(repo, monkeypatch, "--upgrade") == 0
+    salida = capsys.readouterr().out
+    assert f"WARNING {WORKFLOW_REL}: still on tag v{__version__}" in salida
+    assert "disensor pin" in salida and f"current {WORKFLOW_REL}" not in salida
+    assert wf.read_bytes().decode("utf-8") == en_tag
+
+    # Con red: se fija al commit del tag, como lo habria hecho init.
+    monkeypatch.setattr("disensor.init.resolve_tag_commit", lambda v, runner=None: PINNED_SHA)
+    assert correr(repo, monkeypatch, "--upgrade") == 0
+    salida = capsys.readouterr().out
+    assert f"upgraded {WORKFLOW_REL} (pinned to {PINNED_SHA}, the commit of tag v{__version__})" in salida
+    texto = wf.read_bytes().decode("utf-8")
+    assert f"NicolasRocchia/disensor@{PINNED_SHA}  # v{__version__}" in texto
+    assert f"@v{__version__}\n" not in texto
+
+    # Y ya pineado, la siguiente corrida lo dice sin tocarlo.
+    assert correr(repo, monkeypatch, "--upgrade") == 0
+    assert f"current {WORKFLOW_REL} (pinned to {PINNED_SHA}" in capsys.readouterr().out
+    assert wf.read_bytes().decode("utf-8") == texto
+
+
+def test_a_workflow_already_pinned_to_the_current_version_is_not_called_older_offline(repo: Path, monkeypatch, capsys):
+    """Sin red, todo lo que no estuviera literalmente en el tag tomaba la rama del
+    gate mas viejo que el CLI: un workflow pineado al commit de esta misma version,
+    que es el estado final que init y pin producen, recibia el aviso de que el gate
+    iba a rechazar el esquema (ronda 1 de #121). Pero el comentario de la version
+    lo edita cualquiera y un SHA copiado a mano puede estar mal, asi que sin red
+    tampoco se puede decir `current`: se avisa que esta sin verificar y se manda a
+    pin (ronda 2 de #121). Un SHA con el comentario de otra version sigue siendo el
+    gate viejo."""
+    wf = repo / ".github" / "workflows" / "disensor.yml"
+    wf.parent.mkdir(parents=True)
+    pineado = f"jobs:\n  gate:\n    steps:\n      - uses: NicolasRocchia/disensor@{PINNED_SHA}  # v{__version__}\n"
+    wf.write_bytes(pineado.encode("utf-8"))
+    assert correr(repo, monkeypatch, "--upgrade") == 0  # la fixture deja la resolucion sin red
+    salida = capsys.readouterr().out
+    assert f"WARNING {WORKFLOW_REL}" in salida and "disensor pin" in salida
+    assert "nothing offline confirms" in salida
+    assert "older than this CLI" not in salida and "current" not in salida
+    assert wf.read_bytes().decode("utf-8") == pineado
+    # Un SHA inventado con el comentario de esta version recibe el mismo aviso: el
+    # comentario no prueba nada, y la salida no puede decir que el gate esta al dia.
+    wf.write_bytes(pineado.replace(PINNED_SHA, "0" * 40).encode("utf-8"))
+    correr(repo, monkeypatch, "--upgrade")
+    salida = capsys.readouterr().out
+    assert "WARNING" in salida and "disensor pin" in salida and "current" not in salida
+    # Y con el comentario de otra version, el aviso sigue siendo el del gate viejo.
+    wf.write_bytes(pineado.replace(f"# v{__version__}", "# v0.7.0").encode("utf-8"))
+    correr(repo, monkeypatch, "--upgrade")
+    assert "older than this CLI" in capsys.readouterr().out
+
+
 def test_upgrade_with_only_skill_leaves_claude_md_untouched(repo: Path, monkeypatch, capsys):
     """El camino de migracion es el que usa quien ya tenia una instalacion vieja.
 
@@ -284,6 +353,71 @@ def test_an_edited_0_9_block_is_left_alone(cual, repo: Path, monkeypatch, capsys
     assert correr(repo, monkeypatch, "--upgrade", "--no-workflow") == UPGRADE_CONFLICT
     assert ruta.read_bytes() == antes
     assert "CONFLICT" in capsys.readouterr().out
+
+
+def instalacion_011(repo: Path, skill_de: str) -> Path:
+    """Un repositorio como lo dejaba init de 0.11.0 a 0.12.1, con la marca v0.11.
+
+    La seccion de CLAUDE.md fue una sola en ese tramo; la skill tuvo dos textos
+    con la misma marca, el de 0.11.0 y el de 0.12.0 a 0.12.1.
+    """
+    bloque = (BLOQUES / "claude-0.11.txt").read_bytes().decode("utf-8")
+    (repo / "CLAUDE.md").write_bytes(("# Mi proyecto\n\nReglas de la casa.\n\n" + bloque).encode("utf-8"))
+    skill = repo / ".claude" / "skills" / "disensor" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_bytes((BLOQUES / skill_de).read_bytes())
+    return skill
+
+
+@pytest.mark.parametrize("skill_de", ["skill-0.11.0.txt", "skill-0.12.0.txt"])
+def test_a_0_11_installation_is_upgraded(skill_de, repo: Path, monkeypatch, capsys):
+    """El runbook pide ahora el cronometro del ciclo (#114), y eso tiene que
+    llegar a las instalaciones que escribieron de 0.11.0 a 0.12.1, cuya marca
+    dice v0.11. Se reconocen por hash, como las de 0.9, y hay dos skills con
+    esa marca: la 0.12.0 sumo el parrafo de reviewer_seconds sin cambiarla.
+    La primera version de esta prueba instalaba solo la segunda y decia cubrir
+    el tramo entero; lo cazo la ronda adversarial del cambio.
+    """
+    for nombre, tipo in (("claude-0.11.txt", "claude"), (skill_de, "skill")):
+        assert _block_hash((BLOQUES / nombre).read_bytes().decode("utf-8")) in KNOWN_BLOCKS[tipo]
+    skill = instalacion_011(repo, skill_de)
+    assert "Note the clock" not in skill.read_text(encoding="utf-8")
+    assert correr(repo, monkeypatch, "--upgrade", "--no-workflow") == 0
+    salida = capsys.readouterr().out
+    assert f"upgraded CLAUDE.md (v0.11 -> v{BLOCK_VERSION})" in salida
+    assert f"(runbook v0.11 -> runbook v{BLOCK_VERSION})" in salida
+    claude = (repo / "CLAUDE.md").read_text(encoding="utf-8")
+    assert claude.startswith("# Mi proyecto\n\nReglas de la casa.\n\n")
+    assert f"disensor:block v{BLOCK_VERSION}" in claude
+    assert skill.read_text(encoding="utf-8") == SKILL_FRONTMATTER + RUNBOOK
+    assert "Note the clock" in skill.read_text(encoding="utf-8")
+    assert correr(repo, monkeypatch, "--upgrade", "--no-workflow") == 0
+    assert "upgraded" not in capsys.readouterr().out, "la segunda corrida no tiene nada que hacer"
+
+
+def test_a_0_13_installation_is_upgraded(repo: Path, monkeypatch, capsys):
+    """El runbook pide ahora --generator-model (#79) y dice que hacer con la
+    procedencia del consentimiento que la ronda imprime (#84), y eso tiene que
+    llegar a las instalaciones que escribieron 0.13.0 y 0.14.0, cuya marca dice
+    v0.13. En ese tramo hubo un solo texto de cada bloque: init.py no cambio
+    entre los dos tags, y los dos estan en tests/bloques/ tal como salieron.
+    """
+    for nombre, tipo in (("claude-0.13.txt", "claude"), ("skill-0.13.txt", "skill")):
+        assert _block_hash((BLOQUES / nombre).read_bytes().decode("utf-8")) in KNOWN_BLOCKS[tipo]
+    bloque = (BLOQUES / "claude-0.13.txt").read_bytes().decode("utf-8")
+    (repo / "CLAUDE.md").write_bytes(("# Mi proyecto\n\nReglas de la casa.\n\n" + bloque).encode("utf-8"))
+    skill = repo / ".claude" / "skills" / "disensor" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_bytes((BLOQUES / "skill-0.13.txt").read_bytes())
+    assert "--generator-model" not in skill.read_text(encoding="utf-8")
+    assert correr(repo, monkeypatch, "--upgrade", "--no-workflow") == 0
+    salida = capsys.readouterr().out
+    assert f"upgraded CLAUDE.md (v0.13 -> v{BLOCK_VERSION})" in salida
+    assert f"(runbook v0.13 -> runbook v{BLOCK_VERSION})" in salida
+    assert skill.read_text(encoding="utf-8") == SKILL_FRONTMATTER + RUNBOOK
+    assert "--generator-model" in skill.read_text(encoding="utf-8")
+    assert correr(repo, monkeypatch, "--upgrade", "--no-workflow") == 0
+    assert "upgraded" not in capsys.readouterr().out, "la segunda corrida no tiene nada que hacer"
 
 
 def test_upgrade_adds_the_gitignore_entry_once(repo: Path, monkeypatch, capsys):

@@ -325,10 +325,44 @@ def test_the_canonical_shape_is_pinned_to_the_result_version():
     from disensor.round import RESULT_VERSION
     from disensor.template import ROUND_RESULT_ORDINAL, ROUND_RESULT_VERSION
 
-    assert RESULT_VERSION == ROUND_RESULT_VERSION == "disensor/round-result/v2"
-    assert ROUND_RESULT_ORDINAL == 2
+    assert RESULT_VERSION == ROUND_RESULT_VERSION == "disensor/round-result/v4"
+    assert ROUND_RESULT_ORDINAL == 4
     # Brief inyectado: solo la forma entra al hash.
     diff = canonical_pack_text("diff", repository="r", base="a", head="b", brief="B\n")
     plan = canonical_pack_text("plan", repository="r", material_text="M\n", brief="B\n")
-    assert pack_hash(diff) == "sha256:e8dc109541ba98236e271fc60524eee91a8d1f3148138f0b2d9357958a44a3d2"
-    assert pack_hash(plan) == "sha256:a70ca2efc12dec4c55a98256cb3bad24381d4ff7191509ceedc77c36d0ad66ea"
+    assert pack_hash(diff) == "sha256:56e47b3a13cf876de3e910a8ccbd1bdf56a892dede91207dff714cf7e731f914"
+    assert pack_hash(plan) == "sha256:e20c8e796d63c0193a40da06cfdf0db2c26428a971635b27689fcee2f82d843f"
+
+
+def test_the_confinement_distinguishes_the_addressee():
+    """El preambulo dice lo mismo que la consigna: se reporta lo dirigido a ESTA
+    revision, y lo escrito para quien trabaja en el repositorio es material (#91).
+    Eran dos redacciones de la misma regla y ya habian derivado: la del paquete
+    mandaba reportar cualquier texto que dijera "run something"."""
+    from disensor.pack import CONFINEMENT
+
+    text = " ".join(CONFINEMENT.split()).lower()
+    assert "addressed to this review" in text
+    assert "ordinary material" in text
+    assert "addressed to you" not in text
+
+
+def test_the_delivery_says_when_the_recipe_does_not_load_instruction_files():
+    """Con la receta endurecida el revisor recibe el hecho: sus banderas no cargan
+    los archivos de instrucciones del checkout. Es entrega, fuera del hash, y
+    solo viaja cuando quien llama lo pide, que es cuando la entrada lo gano (#91).
+    """
+    from disensor.pack import INSTRUCTIONS_NOT_LOADED
+
+    canonico = canonical_pack_text("diff", repository="github.com/x/y", base="aaa", head="bbb")
+    assert INSTRUCTIONS_NOT_LOADED not in canonico, "es entrega, no forma canonica"
+    con = deliver(canonico, checkout="/x", branch="rama", instructions_disabled=True)
+    nl = chr(10)
+    assert ("Local checkout: /x" + nl + "Branch: rama" + nl + nl + INSTRUCTIONS_NOT_LOADED
+            + nl + nl + "Repository: github.com/x/y") in con
+    assert INSTRUCTIONS_NOT_LOADED not in deliver(canonico, checkout="/x", branch="rama")
+    solo = deliver(canonico, instructions_disabled=True)
+    assert solo.replace(INSTRUCTIONS_NOT_LOADED + nl + nl, "", 1) == canonico
+    # Y afirma lo que la receta hace, no algo que el runner haya observado.
+    assert "NOT loaded" not in INSTRUCTIONS_NOT_LOADED
+    assert "does not load them" in INSTRUCTIONS_NOT_LOADED

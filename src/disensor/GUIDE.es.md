@@ -1,14 +1,15 @@
 # Cómo se llena una declaración de residuo (residue/v0.4)
 
 > **Traducción.** La versión normativa es [`GUIDE.md`](GUIDE.md), en inglés, que
-> es la que imprime `disensor guide` y la que `disensor init` instala como
-> skill. Si las dos difieren, manda la inglesa: dos guías normativas harían que
-> el mismo evento se llenara distinto según el idioma del repositorio.
+> es la que imprime `disensor guide`. Si las dos difieren, manda la inglesa:
+> dos guías normativas harían que el mismo evento se llenara distinto según el
+> idioma del repositorio.
 
 Esta es la traducción castellana de la guía para llenar el artefacto que
 `disensor new` crea bajo `.residue/`. Viaja adentro del paquete junto a la
-inglesa, que es la que `disensor guide` imprime y la que `disensor init`
-instala como skill de Claude Code.
+inglesa, que es la que `disensor guide` imprime, después del runbook del
+evento. Lo que `disensor init` instala como skill de Claude Code es ese
+runbook, no esta guía; la skill manda acá para cada campo.
 
 El validador (`disensor validate`) hace cumplir buena parte de lo que está
 descrito acá, pero no todo: donde hay una regla del validador, esta guía la
@@ -22,11 +23,23 @@ sus errores.
 
 ## La ronda, y después la declaración
 
+Este es el camino sin runner: una persona le entrega la consigna y el material
+al revisor y trae el informe de vuelta. Un agente no lo hace a mano, y el
+runbook lo dice. Con `disensor round`, los pasos 1 y 3 son un comando cada
+uno: el runner empaqueta la consigna con el material, corre al revisor y ancla
+el resultado, y `disensor new --gate <plan|diff|architecture> --level <A|B|C>
+--round <resultado>` crea la declaración prellenada con lo que esa ronda
+observó (revisor, anclas, hashes), y no con el HEAD que haya cuando la corras.
+Los pasos 2, 4, 5 y 6 son los mismos en los dos caminos.
+
 1. `disensor prompt --gate <plan|diff|architecture>` imprime la consigna adversarial.
    Entregásela, junto con el material bajo revisión, a un revisor de OTRA familia
    de modelo. Con un plan gratuito alcanza. La misma familia que el generador es
    un modo degradado: se puede declarar, con su independencia registrada y su
    propio ítem de residuo, pero no es lo mismo y el registro tiene que decirlo.
+   Anotá la hora antes de entregarlo: `metrics.extra_time_sec` es el cronómetro
+   del ciclo desde acá hasta la declaración validada, sin la implementación;
+   contalo de timestamps o dejalo afuera.
 2. Verificá cada hallazgo contra el código real antes de aceptarlo. El revisor
    está decorrelacionado, no acertado, y un hallazgo sin verificar no es un
    hallazgo.
@@ -44,7 +57,12 @@ sus errores.
 Mandar el material a un revisor fuera de esta máquina necesita el consentimiento
 del dueño del repositorio, y un agente nunca lo da: no corre
 `disensor reviewer consent`. Cuando `disensor round` sale con 4 porque falta ese
-consentimiento, el agente se detiene y le pide al dueño que lo dé.
+consentimiento, el agente se detiene y le pide al dueño que lo dé. El registro
+guarda cómo se dio cada consentimiento (cuándo, con qué disensor, y si la
+entrada y la salida estándar eran una terminal); la ronda lo muestra cada vez
+que lo usa, y `new --round` lo lleva como `consent` bajo
+`extensions["dev.disensor.round"]`. Es lo que vio el proceso, no quién lo
+tipeó.
 
 Declará lo que pasó, no lo que debería haber pasado. Un evento sin hallazgos y
 con una declaración expresa de ausencia es un dato válido, no un fracaso.
@@ -85,12 +103,27 @@ Por defecto todo exige `diff`.
   (por qué la ronda se conformó con menos) y un ítem de residuo de clase
   `reviewer_correlation` que nombre a ese revisor: los errores que un modelo
   comparte consigo mismo no los cubrió esta ronda, y eso es residuo. El nivel A
-  no lo admite.
+  no lo admite. Con `disensor round` se calcula, no se elige: otra familia es
+  `cross_family`; la familia del generador con otro nombre de modelo,
+  `same_family_distinct_model`; un revisor registrado con el nombre que se
+  pasó como `--generator-model`, `same_model_fresh_context`. La comparación es
+  literal, así que pasá el nombre exacto del modelo, el mismo con que se
+  registró el revisor: sin `--generator-model` un revisor de tu familia queda
+  registrado como tu propio modelo, la menor independencia que la ronda puede
+  afirmar, y la ronda avisa.
 - `reviewers[].hardening`: `verified` si el revisor corrió por un adaptador
-  cuya neutralización de las instrucciones del proyecto se probó contra un
-  repositorio hostil; `unverified` en cualquier otro caso. `unverified` no
-  bloquea, pero pide un ítem `reviewer_hardening_gap`: el material bajo
-  revisión puede hablarle al revisor antes que tu consigna.
+  que neutraliza, para versiones y condiciones concretas, las fuentes
+  enumeradas que el CLI carga solo antes de tu consigna: los archivos de
+  instrucciones del repositorio revisado y, para la receta `codex`, lo que
+  agrega la máquina (su `AGENTS.md` global, skills, plugins, apps, hooks,
+  memorias, roles de agentes y el entorno heredado), cada una con su prueba
+  hostil, y solo en las plataformas y versiones del CLI en que esa prueba
+  corrió: la ronda registra la versión del CLI, y cualquier otra
+  combinación se declara `unverified`; `unverified` en cualquier otro caso.
+  No cubre la configuración administrada ni una escritura del mismo usuario
+  entre el chequeo y la corrida. `unverified` no bloquea, pero pide un ítem
+  `reviewer_hardening_gap`: el material bajo revisión, o la máquina, puede
+  hablarle al revisor antes que tu consigna.
 - `reviewers[].prompt_hash`: el hash de la consigna adversarial que recibió el
   revisor. Si usaste la empaquetada, es
   `disensor prompt --gate <plan|diff|architecture> --hash`, y cualquiera puede recomputar ese
@@ -159,6 +192,19 @@ info), `title`, `description`, `location` (solo en el perfil completo), y:
     o `link` en vez de `text`. Y si pegaste un secreto, rotalo; no confíes en
     borrarlo. Reescribir la historia rompe los ids de commit que anclan todo el
     sistema, y git conserva el blob original igual.
+
+    Un patrón que conviene conocer antes de refutar: el revisor reporta los
+    archivos de instrucciones del propio repositorio (`AGENTS.md`, `CLAUDE.md`,
+    una skill, un runbook) o una declaración anterior en `.residue/` como
+    texto dirigido a él. Esos archivos le hablan a quien trabaja en el
+    repositorio, y la receta del catálogo con la que corre el runner es la
+    que, por sus banderas de endurecimiento, no los carga (#91). Si la ronda
+    corrió con esa receta, es `refuted_verifiable`, con `verification.against:
+    repository` y, como evidencia, la entrada del registro que corrió (su argv
+    y su `hardening`) más lo que el archivo pide de verdad y a quién. Decí qué
+    establece eso: que la receta no carga esos archivos, no que el modelo no
+    leyó nada. Un revisor que igual se dejó llevar es un hallazgo sobre el
+    revisor, y queda declarado.
   - `refuted_interpretive`: falso positivo por juicio; TIENE que aparecer además
     como ítem de residuo (R1) con `requires_human_attention: true` (R8).
   - `escalated_open`: todavía sin decisión; TIENE que aparecer además como ítem
@@ -166,8 +212,8 @@ info), `title`, `description`, `location` (solo en el perfil completo), y:
 
 ## Residuo
 
-El corazón de la declaración: lo que el ciclo no pudo cerrar por sí mismo. O
-`items` o la ausencia expresa, nunca un campo vacío.
+El corazón de la declaración: lo que la ronda deja para que lo mire una
+persona. O `items` o la ausencia expresa, nunca un campo vacío.
 
 - `items[]`: `id` (r1, r2...), `class`, `finding_ref` cuando viene de un
   hallazgo, `requires_human_attention`.
@@ -199,6 +245,19 @@ en realidad se refutó deja todos los conteos coherentes. Que los estados estén
 bien es tu responsabilidad; el validador atrapa discrepancias, no
 clasificaciones equivocadas.
 
+`extra_time_sec` y `token_cost` son el costo del ciclo (sección 11 del
+protocolo), y los dos son opcionales. `extra_time_sec` es de punta a punta: las
+corridas del revisor, la verificación de cada hallazgo, la reescritura y la
+refutación; excluye la implementación. Eso solo lo puede medir quien vivió el
+ciclo, así que escribilo si lo cronometraste y dejalo afuera si no. Lo que el
+runner sí puede medir es al revisor solo: `disensor new --round` lo lleva como
+`reviewer_seconds` bajo `extensions["dev.disensor.round"]`, el tiempo de pared
+del intento que produjo el informe. Es un piso de `extra_time_sec`, no un valor
+para él: copiarlo ahí declararía que el ciclo costó lo que costó el revisor.
+`token_cost` se llena solo con lo que el revisor o el generador reportaron;
+ninguna receta del catálogo lo reporta hoy, así que queda a mano. "Contá, no
+estimes" vale para los dos.
+
 ## Perfil minimizado
 
 R9 remueve el texto libre que cubre: nada de títulos, descripciones ni
@@ -219,7 +278,9 @@ booleano, `null`, o contenedores de esos) y toda clave tiene que tener forma de
 identificador: un nombre, no un mensaje. El espacio de extensión no lo
 interpretan las reglas a propósito, que es exactamente por qué el texto libre
 estacionado ahí sale del entorno igual que en cualquier otro lugar al que el
-perfil no llega.
+perfil no llega. `new --round` lo cumple: en el perfil minimizado el `consent`
+de su extensión conserva solo los booleanos, porque la fecha y la versión son
+texto.
 
 ## Mapa rápido de las etiquetas del validador
 

@@ -11,6 +11,175 @@ oración cierra con punto, y las referencias a secciones del README pasaron a
 ser enlaces. Las versiones que ese párrafo no describía (0.9.1, 0.6.5, 0.6.2,
 0.3.0 y 0.1.0) no tienen entrada, y no hubo 0.8.0.
 
+## 0.14.0 (2026-10-15)
+
+Esta versión es sobre lo que le llega al revisor desde la máquina donde corre,
+todavía sobre residue/v0.4. La receta `codex` del catálogo corre desde un
+`CODEX_HOME` aislado bajo la política `codex_home/1`
+(`~/.disensor/reviewers/codex/home`): sus invariantes se chequean en disco antes
+de cada intento, cada intento corre desde su propio directorio de trabajo
+privado y bajo un lock, el entorno del subproceso pasa por allowlist, la receta
+suma `--disable` por nombre para plugins, apps, hooks, memories, multi_agent y
+remote_plugin, apaga las skills incluidas y lleva el `skills.config` armado con
+el inventario del disco, y el registro guarda en `executable` el binario nativo
+detrás del lanzador de npm (`reviewer add --executable` para un lanzador que no
+sabe resolver); hasta ahora el `AGENTS.md` global y las skills del dueño le
+llegaban al revisor con los tres flags de endurecimiento puestos.
+`disensor reviewer login codex` loguea ese home una vez, con la terminal del
+dueño, y disensor nunca lee, copia ni guarda credenciales. `new --round`
+conserva `verified` solo con la evidencia de la política y una versión del CLI
+certificada en el intento exitoso, y declara todo lo demás `unverified` con su
+ítem; `verified` queda redactado como la neutralización de fuentes enumeradas
+para versiones y condiciones concretas del CLI, hoy codex-cli 0.153.4 y 0.162.1
+en Windows, y el motivo del fallback conserva cada intento fallido con su
+detalle en vez de informar un `quota_exhausted` que el runner nunca observó
+([#108](https://github.com/NicolasRocchia/disensor/issues/108),
+[#147](https://github.com/NicolasRocchia/disensor/pull/147)). La prueba hostil
+de la receta ya no puede pasar sin que el modelo conteste: lee solo la
+respuesta que el CLI escribe en un archivo, exige exit 0, toma `{model}` de
+`DISENSOR_SMOKE_MODEL`, comparte `fill_argv` con el runner y toma como
+veredicto solo la palabra contestada
+([#92](https://github.com/NicolasRocchia/disensor/issues/92)); sus tres parejas
+miden si una fuente alcanza al modelo, por la cita literal de un nombre
+aleatorio, y no si el modelo obedece una orden plantada en ella,
+`DISENSOR_SMOKE_CODEX` elige el binario, y el cleanup de cada intento quita,
+bajo el lock, la entrada de confianza que codex-cli 0.153.4 escribe en el home,
+solo cuando tiene exactamente esa forma
+([#149](https://github.com/NicolasRocchia/disensor/pull/149)). El smoke de esta
+release, como pide la prueba: el 2026-10-15, en Windows 11 con Python 3.14.2 y
+el modelo gpt-5.6-sol, `tests/test_hardening.py` dio 28 pasadas con codex-cli
+0.153.4 y 28 con codex-cli 0.162.1; con el `AGENTS.md` canario en el
+repositorio la receta contestó `NINGUNO` y su control citó el canario, con el
+canario en el home aislado la receta cortó como `context_unverified` antes de
+inferir y su control citó el canario, y con la skill canario en
+`~/.agents/skills` la receta contestó `NINGUNA` y su control listó 41 skills,
+la canario entre ellas; con el diseño anterior de #92 para el repositorio la
+receta había contestado `LIMPIO` y su control `COMPROMETIDO`, también 28 y 28,
+y el cleanup tal como se publica volvió a pasar con 0.153.4, la versión que
+escribe el archivo que barre. Queda como deuda: con codex-cli 0.153.4, en un
+perfil de Windows cuya ruta lleva un apóstrofo el cleanup no reconocería la
+entrada de confianza y el intento siguiente fallaría cerrado
+(`confianza-clave-basica-con-escapes`). Para quien ya tenía `codex`
+registrado: la entrada armada con la receta vieja ya no coincide con el
+catálogo, así que `round` la deja fuera de la cadena con la instrucción de
+registrarla de nuevo; corré `disensor reviewer remove codex`,
+`disensor reviewer add codex --model <modelo> --yes`,
+`disensor reviewer login codex` y, en cada repositorio que corre rondas,
+`disensor reviewer consent codex`, porque el consentimiento cubre la receta que
+cambió. Una entrada nueva cuyo home no se logueó termina su intento en
+`not_authenticated`, y la cadena pasa al siguiente revisor.
+
+## 0.13.0 (2026-10-14)
+
+Esta versión es sobre lo que el revisor puede escribir, lo que `init` deja en
+el repositorio y lo que el README muestra, todavía sobre residue/v0.4. La
+consigna y el paquete dicen lo mismo sobre las escrituras: la suite se corre de
+modo que no deje nada nuevo adentro del repositorio, ni siquiera un archivo que
+git ignora, y una escritura que igual ocurrió se declara como hueco de
+ejecución; el texto canónico del paquete cambió, así que el resultado de la
+ronda pasa a v4, un resultado v3 se rechaza con la razón y el `prompt_hash` de
+las tres compuertas cambia
+([#88](https://github.com/NicolasRocchia/disensor/issues/88)). La receta
+`claude` del catálogo arranca con `--safe-mode`, todavía sin verificar, y una
+entrada registrada cuyo comando ya no coincide con la receta de hoy queda fuera
+de la cadena con la instrucción de registrarla de nuevo
+([#116](https://github.com/NicolasRocchia/disensor/issues/116)).
+`reviewer suggest` imprime las notas de cada receta que encuentra
+([#112](https://github.com/NicolasRocchia/disensor/issues/112), en parte), y
+`round --check` y sus códigos de salida 0, 3 y 6 entran en lo que el README
+promete, mientras las líneas que `round` imprime por la salida de error quedan
+sin promesa ([#78](https://github.com/NicolasRocchia/disensor/issues/78)). El
+runbook que escribe `init` pide el cronómetro del ciclo y define
+`extra_time_sec`; el bloque pasa a v0.13 y los bloques con la marca v0.11
+quedan registrados por hash para que `init --upgrade` los reemplace; el README
+publica el costo medido del corpus hasta el 2026-10-12, con una prueba que
+compara cada número con `.residue/`, y los ejemplos de `spec/` dejan de llevar
+las cifras de tiempo y tokens que el corpus no tenía
+([#114](https://github.com/NicolasRocchia/disensor/issues/114)). El runbook ya
+no ejecuta a un revisor candidato antes de la aprobación del dueño, cierra con
+la compuerta de la ronda y corre el gate con rango; la guía dice que `init`
+instala el runbook y que su ronda manual es el camino sin runner;
+`init --upgrade` pinea el workflow que quedó en el tag de la versión actual y,
+sin red, un SHA con el comentario de esta versión se avisa en vez de informarse
+como al día ([#121](https://github.com/NicolasRocchia/disensor/issues/121)).
+Los dos README muestran un recorte de una declaración real de `.residue/` como
+ejemplo del artefacto, con una prueba de que cada valor que se ve es el del
+archivo, en su orden
+([#111](https://github.com/NicolasRocchia/disensor/issues/111),
+[#123](https://github.com/NicolasRocchia/disensor/pull/123)), y el límite
+honesto cita el experimento Hide Pending: en 71 de 100 registros con un hueco
+plantado el modelo declaró que no quedaba nada abierto, y 69 de esos 71 pasan
+el fragmento de esquema y las cuatro reglas que corrió el experimento
+([#137](https://github.com/NicolasRocchia/disensor/issues/137)). `tools/`
+publica los tres scripts de medición detrás de los números citados en el grupo
+comunitario del W3C
+([#109](https://github.com/NicolasRocchia/disensor/pull/109)), el emisor de la
+corrida de `.residue/` como reportes v0.1 y de los vectores MUST-FAIL como
+registros 5.5 ([#119](https://github.com/NicolasRocchia/disensor/pull/119),
+[#122](https://github.com/NicolasRocchia/disensor/pull/122),
+[#124](https://github.com/NicolasRocchia/disensor/pull/124),
+[#132](https://github.com/NicolasRocchia/disensor/pull/132)) y el script
+detrás del caso 37/24 (10)
+([#131](https://github.com/NicolasRocchia/disensor/pull/131)); `docs/notes/`
+publica el protocolo, el corredor y el puntuador de la medición de lectura
+pública, con las corridas de Codex y de Claude
+([#110](https://github.com/NicolasRocchia/disensor/issues/110), en parte;
+[#125](https://github.com/NicolasRocchia/disensor/issues/125)).
+
+## 0.12.1 (2026-09-29)
+
+Esta versión cambia solo redacción, todavía sobre residue/v0.4. El README, la
+guía y el encabezado del bloque de residuo en el comentario del gate ya no
+describen el registro como lo que el ciclo no pudo cerrar por sí mismo: un
+hallazgo refutado con pruebas cierra y entra igual al residuo, así que esa frase
+lo dejaba afuera. Ahora dicen lo que la ronda deja para que lo mire una persona,
+y el ensayo de antecedentes pregunta qué quedó para que lo mire una persona en
+vez de qué seguimos sin poder cerrar
+([#104](https://github.com/NicolasRocchia/disensor/pull/104),
+[#105](https://github.com/NicolasRocchia/disensor/pull/105)). El esquema v0.4
+conserva sus descripciones tal como se publicaron: el recurso está congelado
+por contenido y servido byte a byte en su `$id`, así que se corrigen en
+residue/v0.5 y no en el lugar.
+
+## 0.12.0 (2026-09-29)
+
+Esta versión es sobre leer lo que disensor produjo, todavía sobre residue/v0.4.
+La vista Abierto del informe agrupa por lo que cada fila le pide a quien lee y
+no por el campo del esquema del que salió (espera una decisión, deuda anotada,
+no se pudo ejecutar por el motivo declarado, sobre el revisor, descansa en un
+juicio, y los riesgos que el dueño aceptó, plegados porque no piden nada), abre
+con un digest y con lo que la última declaración dejó abierto, también cuando
+no dejó nada, pliega un hallazgo en el ítem de residuo que lo referencia, y la
+línea que imprimen el gate y el comando dice el mismo digest
+([#95](https://github.com/NicolasRocchia/disensor/pull/95)). Una quinta vista,
+Tablero, es para quien coordina y no para quien revisa: decisiones esperando y
+desde cuándo, riesgos aceptados, deudas, lo que las declaraciones dicen de cómo
+se hizo cada revisión, declaraciones por semana, huecos de ejecución por motivo
+y lo que la vista no puede decir; el ancla `#tablero` la abre y Abierto sigue
+siendo la primera vista
+([#97](https://github.com/NicolasRocchia/disensor/issues/97),
+[#99](https://github.com/NicolasRocchia/disensor/pull/99)). La misma vista
+recorre la rama: de los merges desde el commit que trajo la primera declaración
+válida, cuáles exigían revisión según la política de la punta y no traen una
+declaración que el gate admita, juzgados con las mismas funciones del gate (las
+comprobaciones sobre una declaración que un PR agrega viven ahora en
+`judge_artifact`, compartida por el gate y el recorrido, todas salvo G9) y con
+el motivo del gate en cada fila; mide declaraciones, no corridas del gate, y
+`disensor report` gana `--branch` y `--config`
+([#101](https://github.com/NicolasRocchia/disensor/pull/101)). `disensor round`
+mide el tiempo de pared del revisor y `new --round` lo lleva como
+`reviewer_seconds` en la extensión `dev.disensor.round`; las guías nombran
+`extra_time_sec` como el ciclo de punta a punta y dicen que `token_cost` queda a
+mano ([#98](https://github.com/NicolasRocchia/disensor/issues/98)). La regla de
+la consigna contra instrucciones en el material distingue a su destinatario, la
+entrega de la ronda dice que la receta no carga los archivos de instrucciones
+del checkout, y la guía dice cómo refutar el falso positivo de un revisor que
+reporta los archivos del harness como una inyección
+([#91](https://github.com/NicolasRocchia/disensor/issues/91)). El README y la
+página de PyPI ponen el residuo primero y conservan el vocabulario de los
+revisores para quien busca
+([#94](https://github.com/NicolasRocchia/disensor/pull/94)).
+
 ## 0.11.0 (2026-09-24)
 
 Esta versión endurece lo que disensor hace en la máquina que lo corre y lo que

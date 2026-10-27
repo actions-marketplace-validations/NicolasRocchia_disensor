@@ -36,6 +36,7 @@ from disensor.report import (
     SEVERITY_LEVEL,
     SEVERITY_NAME,
     STATE_NAME,
+    E,
     Source,
     aggregate,
     build_html,
@@ -120,7 +121,10 @@ def test_residue_items_attention_and_absences_match_an_independent_walk():
     declarations, unreadable = read_directory(RESIDUE)
     model = aggregate(declarations, unreadable)
     assert sum(len(d["items"]) for d in declarations) == items
-    assert len(model.open_groups[0][3]) == attention
+    # Every item marked for attention is in exactly one group of the open
+    # view, whatever its class; the ones not marked are in none.
+    in_queue = [r for _, _, _, rows in model.open_groups for r in rows if r["kind"] == "item"]
+    assert len(in_queue) == attention
     assert sum(1 for d in declarations if d["absence"]) == absences
 
 
@@ -181,7 +185,10 @@ def test_unreadable_files_are_listed_and_never_stop_the_report(tmp_path, monkeyp
     assert run(["report"]) == 0
     out = capsys.readouterr().out
     assert "4 files unreadable" in out
-    assert out.strip().splitlines()[-1].startswith("1 declaration,")  # the path is always the last line
+    lines = out.strip().splitlines()
+    assert lines[-2].startswith("1 declaration,")
+    assert lines[-1].startswith("the latest declaration (")  # the path is always the last line
+    assert lines[-1].endswith(str(tmp_path / "informe-residuo.html"))
     page = (tmp_path / "informe-residuo.html").read_text(encoding="utf-8")
     for name in ("roto.json", "vacio.json", "evento-lista.json", "hallazgos-texto.json"):
         assert name in page
@@ -338,21 +345,199 @@ def test_a_symlink_to_the_evidence_directory_counts_as_the_evidence_directory(tm
 
 
 def test_the_summary_line_and_quiet(tmp_path, monkeypatch, capsys):
+    """The terminal answers what the page opens with: the digest of the open
+    view, then what the latest declaration left open, and the path last."""
     write(tmp_path / ".residue", "a.json", example("example_2_diff_gate.json"))
     monkeypatch.chdir(tmp_path)
     assert run(["report"]) == 0
-    out = capsys.readouterr().out.strip()
-    assert out.endswith(str(tmp_path / "informe-residuo.html"))
-    assert re.match(r"1 declaration, \d+ items? asks? for human attention -> ", out)
+    out = capsys.readouterr().out.strip().splitlines()
+    assert out == [
+        "1 declaration, 2 declared open: 1 awaits a decision (oldest 2026-07-15), "
+        "1 execution gap with human attention",
+        f"the latest declaration (7c8d9e0f) left 2 items open -> {tmp_path / 'informe-residuo.html'}",
+    ]
+    write(tmp_path / "quiet", "a.json", nothing_open())
+    assert run(["report", "--residue", "quiet", "--out", "quiet.html"]) == 0
+    out = capsys.readouterr().out.strip().splitlines()
+    assert out == [
+        "1 declaration, nothing declared open",
+        f"the latest declaration (0e0e0e0e) left nothing open -> {tmp_path / 'quiet.html'}",
+    ]
     assert run(["report", "--quiet"]) == 0
     assert capsys.readouterr().out == ""
+
+
+def nothing_open() -> dict:
+    """A declaration newer than the two examples that leaves nothing open: its
+    findings closed by the cycle, its one item not marked for attention."""
+    data = example("example_1_plan_gate.json")
+    data["event"]["event_id"] = "0e0e0e0e-0000-4000-8000-000000000000"
+    data["event"]["created_at"] = "2026-08-01T10:00:00-03:00"
+    for f in data["findings"]:
+        if f["final_state"] == "owner_decision":
+            f["final_state"] = "incorporated"
+    assert all(not it["requires_human_attention"] for it in data["residue"]["items"])
+    return data
+
+
+def test_the_open_view_groups_rows_by_what_they_ask_and_the_digest_sums_the_groups(tmp_path):
+    """The escalation item r1 points at the escalated finding h2: one decision,
+    one row, carrying the finding's title. The accepted risk is folded; the
+    items not marked for attention stay out; the digest says the numbers of
+    the groups and the oldest date of each."""
+    residue = tmp_path / ".residue"
+    write(residue, "a.json", example("example_1_plan_gate.json"))
+    write(residue, "b.json", example("example_2_diff_gate.json"))
+    declarations, unreadable = read_directory(residue)
+    model = aggregate(declarations, unreadable)
+    groups = {key: rows for key, _, _, rows in model.open_groups}
+    assert [(r["kind"], r["id"]) for r in groups["decision"]] == [("item", "r1")]
+    assert [r["id"] for r in groups["gap:environment_not_reproducible"]] == ["r3"]
+    assert [r["id"] for r in groups["accepted"]] == ["h6"]
+    assert not groups["debt"] and not groups["judgement"] and not groups["reviewer"]
+    assert model.open_total == 3
+    page = build_html(declarations, unreadable, Source(directory=".residue"))
+    assert '<div class="txt origen"><b>Escalado abierto</b> ' in page
+    assert "<b>3</b> ítems declarados abiertos, sin evidencia posterior de cierre." in page
+    assert "<b>1</b> espera una decisión, la más vieja declarada el 15/07/2026" in page
+    assert "<b>1</b> hueco de ejecución que pide atención humana: 1 entorno no reproducible." in page
+    assert "<b>1</b> riesgo aceptado por el dueño, plegado al final: no pide acción." in page
+    assert '<details class="grupo plegado" data-grupo="accepted">' in page
+    assert 'data-grupo="debt"' not in page
+    # The switch orders each group by its own index: one row zero per group shown.
+    assert page.count('data-orden="0"') == 3
+
+
+def test_a_finding_ref_from_an_item_that_asks_something_else_hides_nothing(tmp_path):
+    """The schema lets any residue item point at any finding, and the rules
+    only tie class to state for three states. An attention-marked
+    reviewer_correlation item pointing at an owner_decision finding is valid,
+    and the accepted risk has to stay in its group and in the digest: the row
+    folds into the item only when both ask the same thing. Found by the
+    reviewer of the round that declared this change."""
+    data = example("example_1_plan_gate.json")
+    accepted = next(f for f in data["findings"] if f["final_state"] == "owner_decision")
+    data["residue"]["items"].append({
+        "id": "r99", "class": "reviewer_correlation",
+        "reviewer_ref": data["actors"]["reviewers"][0]["reviewer_id"],
+        "finding_ref": accepted["id"], "requires_human_attention": True,
+        "description": "the reviewer shares the generator's family, for this event only",
+    })
+    from disensor.rules import validate_artifact
+    assert not validate_artifact(data)
+    residue = tmp_path / ".residue"
+    write(residue, "a.json", data)
+    declarations, unreadable = read_directory(residue)
+    model = aggregate(declarations, unreadable)
+    groups = {key: [(r["kind"], r["id"]) for r in rows] for key, _, _, rows in model.open_groups}
+    assert groups["reviewer"] == [("item", "r99")]
+    assert groups["accepted"] == [("finding", accepted["id"])]
+    assert model.open_total == 2
+    page = build_html(declarations, unreadable, Source(directory=".residue"))
+    assert "<b>1</b> riesgo aceptado por el dueño" in page
+    assert E(accepted["risk_record"]) in page
+
+
+# --- the board ------------------------------------------------------------------
+
+def board_of(page: str) -> str:
+    return page[page.index('id="v-tablero"'):page.index("</main>")]
+
+
+def test_the_board_sums_what_its_panels_list_and_opens_with_the_limit(tmp_path):
+    """The board is for whoever coordinates: each figure on top is the length
+    of the panel under it, the note that nothing records a closure comes
+    before the first panel, the decisions carry the date the age cuts are
+    counted from, and the tab and its anchor exist."""
+    residue = tmp_path / ".residue"
+    write(residue, "a.json", example("example_1_plan_gate.json"))
+    write(residue, "b.json", example("example_2_diff_gate.json"))
+    write(residue, "c.json", nothing_open())
+    declarations, unreadable = read_directory(residue)
+    model = aggregate(declarations, unreadable)
+    groups = {key: rows for key, _, _, rows in model.open_groups}
+    assert (len(groups["decision"]), len(groups["debt"]), len(groups["accepted"])) == (1, 0, 1)
+    assert (model.gaps_total, model.gaps_attention) == (1, 1)
+    board = board_of(build_html(declarations, unreadable, Source(directory=".residue")))
+    assert '<span class="rotulo">Esperan una decisión</span><span class="valor">1</span>' in board
+    assert '<span class="rotulo">Deudas anotadas</span><span class="valor">0</span>' in board
+    assert '<span class="rotulo">Huecos de ejecución</span><span class="valor">1</span>' in board
+    assert board.index("El artefacto no registra cierres") < board.index('<section class="panel')
+    assert board.count("data-desde=") == 1
+    assert "Ninguna deuda registrada." in board
+    assert '<span class="n">entorno no reproducible</span>' in board
+    page = build_html(declarations, unreadable, Source(directory=".residue"))
+    assert 'data-v="tablero">Tablero</button>' in page
+    assert 'location.hash === "#tablero"' in page
+
+
+def test_the_board_counts_process_health_over_the_events_that_declare_the_field(tmp_path):
+    """Independence and hardening did not exist before v0.4: a v0.3
+    declaration is not a failed one but one that does not declare the field,
+    and each meter says how many do not."""
+    residue = tmp_path / ".residue"
+    write(residue, "a.json", example("example_2_diff_gate.json"))   # cross_family, no hardening, confinement verified
+    write(residue, "b.json", artifact("v0.3", "valid_diff_gate"))   # neither independence nor hardening
+    declarations, unreadable = read_directory(residue)
+    h = aggregate(declarations, unreadable).health
+    assert h["events"] == 2
+    assert (h["cross_family"], h["independence_declared"]) == (1, 1)
+    assert (h["hardening_verified"], h["hardening_declared"]) == (0, 0)
+    assert (h["confinement_verified"], h["arbiter"], h["absence"]) == (2, 2, 0)
+    board = board_of(build_html(declarations, unreadable, Source(directory=".residue")))
+    assert "1 declaración no trae el campo (v0.2 y v0.3)" in board
+    assert "2 declaraciones no traen el campo (v0.2 y v0.3)" in board
+    assert '<div class="v">1 de 1</div>' in board
+    assert '<div class="v">0 de 0</div>' in board
+
+
+def test_the_board_counts_declarations_per_week_and_names_the_bucket(tmp_path):
+    residue = tmp_path / ".residue"
+    write(residue, "a.json", example("example_1_plan_gate.json"))   # 2026-06-28, ISO week 26
+    write(residue, "b.json", example("example_2_diff_gate.json"))   # 2026-07-15, week 29
+    write(residue, "c.json", nothing_open())                        # 2026-08-01, week 31
+    declarations, unreadable = read_directory(residue)
+    model = aggregate(declarations, unreadable)
+    assert model.week_unit == "week"
+    assert [s["declarations"] for s in model.by_week] == [1, 0, 0, 1, 0, 1]
+    board = board_of(build_html(declarations, unreadable, Source(directory=".residue")))
+    assert "Declaraciones por semana" in board
+    assert 'title="semana 26, desde el 22/06/2026: 1 declaración"' in board
+    assert board.count("<span>S") == 6
+
+
+def test_the_block_of_the_latest_declaration_shows_what_it_left_open_and_says_when_nothing(tmp_path):
+    residue = tmp_path / ".residue"
+    write(residue, "a.json", example("example_1_plan_gate.json"))
+    write(residue, "b.json", example("example_2_diff_gate.json"))
+    latest_id = example("example_2_diff_gate.json")["event"]["event_id"]
+    declarations, unreadable = read_directory(residue)
+    model = aggregate(declarations, unreadable)
+    assert [(r["kind"], r["id"]) for r in model.now_rows] == [("item", "r1"), ("item", "r3")]
+    page = build_html(declarations, unreadable, Source(directory=".residue"))
+    block = page[page.index('<section class="ahora">'):page.index("</section>", page.index('<section class="ahora">'))]
+    assert "Lo que dejó abierto la última declaración" in block
+    assert f'<span class="c">2</span><span class="d"><a href="#d-{latest_id}">' in block
+    # Rows of the block carry no order index and no tag: the heading says whose they are.
+    assert "data-orden" not in block and "etq ultima" not in block
+    assert block.count('<div class="fila ') == 2
+    # A newer declaration that left nothing open still gets the block, saying so.
+    write(residue, "c.json", nothing_open())
+    page = html_of(residue)
+    assert "No dejó ítems abiertos" in page
+    # No row of the queue is hers, so none carries the tag (her card in the
+    # other view still does: that view names the latest whatever it left).
+    open_view = page[page.index('id="v-abierto"'):page.index('id="v-declaraciones"')]
+    assert "etq ultima" not in open_view
+    assert page.count('data-orden="0"') == 3
 
 
 def test_a_title_holding_every_marker_reaches_the_page_intact(tmp_path):
     """The template is filled in one pass: what a declaration says is never
     rescanned for markers, so a title made of them survives."""
     data = example("example_2_diff_gate.json")
-    title = "@@REPO@@ @@PERIODO@@ @@PESTANAS@@ @@ABIERTO@@ @@DECLARACIONES@@ @@CORPUS@@ @@CASOS@@ @@ILEGIBLES@@ @@PIE@@"
+    title = ("@@REPO@@ @@PERIODO@@ @@PESTANAS@@ @@ABIERTO@@ @@DECLARACIONES@@ @@CORPUS@@ @@CASOS@@ @@TABLERO@@ "
+             "@@ILEGIBLES@@ @@PIE@@")
     data["findings"][0]["title"] = title
     write(tmp_path / ".residue", "a.json", data)
     page = html_of(tmp_path / ".residue")
@@ -509,3 +694,49 @@ def test_a_failed_write_leaves_the_previous_report_intact(tmp_path, monkeypatch)
         write_html(out, "<p>nuevo y mucho mas largo que el anterior</p>")
     assert out.read_text(encoding="utf-8") == "<p>viejo</p>"
     assert not list(tmp_path.glob("*.tmp"))
+
+
+# --- the consent behind the round (#84) ----------------------------------------
+
+@pytest.mark.parametrize("consent, shown", [
+    ({"recorded": True, "given_at": "2026-10-15T12:00:00Z", "disensor_version": "0.15.0",
+      "stdin_terminal": True, "stdout_terminal": True},
+     "dado con terminal interactiva el 2026-10-15"),
+    ({"recorded": True, "given_at": "2026-10-15T12:00:00Z", "disensor_version": "0.15.0",
+      "stdin_terminal": False, "stdout_terminal": True},
+     "dado <b>sin terminal interactiva</b> el 2026-10-15"),
+    ({"recorded": True, "stdin_terminal": False, "stdout_terminal": False},
+     "dado <b>sin terminal interactiva</b></dd>"),
+    ({"recorded": False}, "procedencia no registrada"),
+])
+def test_the_card_says_how_the_consent_of_the_round_was_given(tmp_path, consent, shown):
+    """A consent given without a terminal is visible to whoever reads the
+    declaration, not only to whoever ran the round. The minimized profile
+    carries the booleans alone, and the card says what it has."""
+    declaration = example("example_2_diff_gate.json")
+    declaration["extensions"] = {"dev.disensor.round": {"result_version": 4, "consent": consent}}
+    write(tmp_path / ".residue", "a.json", declaration)
+    page = html_of(tmp_path / ".residue")
+    assert "<dt>Consentimiento de envío</dt>" in page
+    assert shown in page
+
+
+@pytest.mark.parametrize("extensions", [
+    None,
+    {"dev.disensor.round": {"result_version": 4}},
+    {"dev.disensor.round": {"consent": "texto"}},
+    {"dev.disensor.round": "texto"},
+    ["no", "es", "un", "objeto"],
+])
+def test_without_a_consent_of_the_shape_new_writes_there_is_no_row(tmp_path, extensions):
+    """The extension space is nobody's contract: a shape the report does not
+    know is read as absent, and the declaration still renders."""
+    declaration = example("example_2_diff_gate.json")
+    if extensions is None:
+        declaration.pop("extensions", None)
+    else:
+        declaration["extensions"] = extensions
+    write(tmp_path / ".residue", "a.json", declaration)
+    declarations, unreadable = read_directory(tmp_path / ".residue")
+    assert len(declarations) == 1 and not unreadable
+    assert "Consentimiento de envío" not in html_of(tmp_path / ".residue")

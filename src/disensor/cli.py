@@ -217,7 +217,11 @@ def build_parser() -> argparse.ArgumentParser:
                      choices=["anthropic", "openai", "google", "meta", "mistral", "other"],
                      help="Family of the assistant that produced the material, to keep R4.")
     rnd.add_argument("--generator-model", default=None,
-                     help="Model of the generator, to tell same-model from same-family.")
+                     help="Exact model name of the generator, spelled as a reviewer of its family "
+                          "was registered: the only thing that tells the generator's own model "
+                          "(same_model_fresh_context) from another model of the family. Without "
+                          "it, a reviewer of that family is recorded as the same model, the "
+                          "least independence the round can claim.")
     rnd.add_argument("--base", default=None)
     rnd.add_argument("--head", "--cabeza", default=None)
     rnd.add_argument("--material", default=None,
@@ -263,6 +267,12 @@ def build_parser() -> argparse.ArgumentParser:
     radd.add_argument("--egress", choices=["local", "cloud", "unknown"], default="unknown")
     radd.add_argument("--yes", action="store_true",
                       help="Approve exactly what the command prints before writing it.")
+    radd.add_argument("--executable", metavar="PATH",
+                      help="Absolute path of the native binary, for a catalogued recipe under "
+                           "an isolation policy whose launcher this version cannot see through. "
+                           "The entry is registered with unverified hardening: the hostile test "
+                           "ran against the binary the installation resolves, not a file named "
+                           "by hand.")
     # REMAINDER y no nargs=+: el argv de un revisor esta lleno de cosas que
     # parecen flags nuestros (-c, --model), y argparse las reclamaria para si.
     # Todo lo que sigue a --command es del revisor.
@@ -288,6 +298,26 @@ def build_parser() -> argparse.ArgumentParser:
     rrm.add_argument("id")
     rrm.set_defaults(func=main_reviewer)
 
+    rlog = racc.add_parser(
+        "login",
+        help="Sign a reviewer's isolated home in, as the owner (recipes under an isolation policy).",
+        description=(
+            "A reviewer under an isolation policy runs from its own CODEX_HOME, with nothing "
+            "of this machine's codex configuration in it, so it needs its own credentials. "
+            "This runs the CLI's login with that home and the terminal inherited: the owner "
+            "completes it in the browser, or with --device-auth, or pipes a key to "
+            "--with-api-key. disensor never reads, copies or stores credentials."
+        ),
+    )
+    rlog.add_argument("id")
+    rlog.add_argument("--status", action="store_true",
+                      help="Only ask the CLI whether the isolated home is signed in.")
+    rlog.add_argument("--device-auth", action="store_true",
+                      help="Use the CLI's device code flow instead of the browser callback.")
+    rlog.add_argument("--with-api-key", action="store_true",
+                      help="The CLI reads the key from standard input; disensor does not.")
+    rlog.set_defaults(func=main_reviewer)
+
     report = sub.add_parser(
         "report",
         help="Write a self-contained HTML report of the residue declarations: what stayed open, "
@@ -310,6 +340,12 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--since", type=iso_date, default=None, metavar="DATE",
                         help="Only declarations whose event.created_at falls on or after this date "
                              "(YYYY-MM-DD). A declaration whose date cannot be read is kept and marked.")
+    report.add_argument("--branch", default="HEAD", metavar="REF",
+                        help="Branch whose first-parent history the Tablero view crosses with the declarations "
+                             "at its tip, to list the merges that demanded a review and carry none (default: HEAD).")
+    report.add_argument("--config", default="disensor.config.json", metavar="FILE",
+                        help="Configuration file, read at the tip of --branch, that decides which merges demanded "
+                             "a review: the same file the gate runs with (default: disensor.config.json).")
     report.add_argument("--quiet", action="store_true", help="Print nothing on success.")
     report.set_defaults(func=main_report)
 

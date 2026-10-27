@@ -11,11 +11,119 @@ como un archivo JSON en tu repo, al lado del código que juzga.
 
 *This document is also available [in English](https://github.com/NicolasRocchia/disensor/blob/main/README.md).*
 
-Revisión adversarial de código con IA entre modelos de familias distintas, que termina en una declaración de residuo: un CLI y un gate de CI que validan el registro que la revisión deja. Implementación de referencia del artefacto definido a partir del método de **desacuerdo controlado**: un modelo genera, un modelo de otra familia ataca, el generador verifica cada hallazgo, y el ciclo termina cuando todo hallazgo quedó resuelto, refutado con evidencia o escalado a un humano.
+Ni un badge verde ni un puntaje de cobertura. Un registro versionado de lo que la revisión no pudo establecer: qué hallazgos se verificaron y contra qué, cuáles se refutaron, qué no se pudo ejecutar y qué sigue descansando sobre el juicio de alguien. El registro dice quién generó el cambio, quién lo revisó y de qué familia de modelos, sobre qué commits, con qué consigna y quién aceptó el riesgo residual. Lista residuo, no cobertura: dirige el escrutinio del revisor humano en lugar de leerse como sello de calidad. Un CLI lo valida, y un gate de CI frena el pull request cuando el cambio exige un registro y ese registro falta, es genérico o no coincide con el cambio que el PR hace.
 
-El artefacto que este repo define y hace cumplir registra cómo terminó cada evento de revisión: los hallazgos con su estado terminal, y el **residuo**: lo que el ciclo no pudo cerrar por sí mismo y descansa sobre el juicio de alguien. La declaración lista residuo, no cobertura: dirige el escrutinio del revisor humano en lugar de leerse como sello de calidad.
+El método detrás es el **desacuerdo controlado**: un modelo genera, un modelo de otra familia ataca, el generador verifica cada hallazgo, y el ciclo termina cuando todo hallazgo quedó resuelto, refutado con evidencia o escalado a un humano. Este repositorio es la implementación de referencia del artefacto que ese método define, la declaración de **residuo**: lo que la ronda deja para que lo mire una persona.
 
 Paper del método: Rocchia, N. (2026), *Desacuerdo controlado: revisión adversarial automatizada con un segundo asistente de código en el desarrollo de software*, DOI [10.5281/zenodo.21633495](https://doi.org/10.5281/zenodo.21633495).
+
+## Cómo se ve el registro
+
+Un extracto de un evento real de este repositorio, de [`.residue/27089d19-ee91-4c6c-b517-63b9627969e0.json`](https://github.com/NicolasRocchia/disensor/blob/main/.residue/27089d19-ee91-4c6c-b517-63b9627969e0.json), la declaración del [#101](https://github.com/NicolasRocchia/disensor/pull/101). Cada valor que se ve es el del archivo, en su orden, y una prueba falla si los dos divergen. Un cambio generado por un modelo de Anthropic pasó por doce corridas de un revisor de OpenAI, que devolvieron diecinueve hallazgos: dieciocho se incorporaron y uno se refutó con evidencia. Abajo van la entrada del revisor de una de esas corridas, los dos hallazgos que salieron de ella y el ítem de residuo que uno de los dos dejó. Las claves y los valores enumerados son el contrato y se leen igual en cualquier idioma; la prosa de adentro está en castellano porque así escribe la gente de este repositorio.
+
+<!-- example-from: .residue/27089d19-ee91-4c6c-b517-63b9627969e0.json -->
+```json
+{
+  "schema": "residue/v0.4",
+  "event": {
+    "event_id": "27089d19-ee91-4c6c-b517-63b9627969e0",
+    "created_at": "2026-09-29T10:21:11-03:00",
+    "repository": "github.com/NicolasRocchia/disensor",
+    "gate": "diff",
+    "criticality_level": "B",
+    "base_commit": "b340cfc30fc418957f2dfafc82c1e14bf8e87884",
+    "head_commit": "c2970915df2501b5eb214e3272174bb03638f610"
+  },
+  "actors": {
+    "generator": {
+      "family": "anthropic",
+      "model": "claude-fable-5-1"
+    },
+    "reviewers": [
+      {
+        "reviewer_id": "r8",
+        "family": "openai",
+        "model": "gpt-5.6-sol",
+        "independence": "cross_family",
+        "confinement": {
+          "mode": "read_only_by_instruction",
+          "verified": true,
+          "verification_method": "clean_git_status"
+        },
+        "hardening": "verified",
+        "prompt_hash": "sha256:3494df5ebd20cc793ff9c5a214a2e715758e69c41bbc9e09b70f7d3064ee6a1c"
+      }
+    ],
+    "human_arbiter": {
+      "present": true
+    }
+  },
+  "findings": [
+    {
+      "id": "h15",
+      "origin": "r8",
+      "severity": "major",
+      "title": "Una declaracion que el gate rechaza por sus propias comprobaciones daba por cubierto el merge",
+      "description": "El recorrido validaba el esquema y aplicaba G5, G6 y G7, pero no las comprobaciones por artefacto del gate: una declaracion de nivel C en un repositorio de nivel B (G2), un id no canonico o un archivo con otro nombre (G8), o un nivel A sin confinamiento admitido (G4) cubrian igual. Las comprobaciones del gate se extrajeron a gate.judge_artifact, que _run_gate y el recorrido comparten; el recorrido no aplica G9 porque una version anterior del esquema era la vigente cuando un merge viejo ocurrio, y lo dice. Las declaraciones que el PR agrego se juzgan como en el gate, y una mutacion de evidencia o un historico ilegible tambien lo dejan sin cobertura, como al PR.",
+      "location": "src/disensor/gate.py (judge_artifact); src/disensor/branch.py (_judge_merge, _historical_ids)",
+      "final_state": "incorporated",
+      "verification": {
+        "against": "repository",
+        "detail": "Comparadas las comprobaciones inline de _run_gate (G9, G8, G2, G3, G4, G5) con lo que aplicaba _judge_merge; la extraccion conserva el orden y los textos, y la suite del gate sigue en verde."
+      },
+      "fix_verification": {
+        "type": "specific_test",
+        "reference": "tests/test_branch.py::test_a_declaration_the_gate_rejects_on_its_own_checks_covers_nothing, que corre run_gate sobre el mismo PR y afirma que devuelve 1"
+      }
+    },
+    {
+      "id": "h16",
+      "origin": "r8",
+      "severity": "info",
+      "title": "La resolucion de un merge con conflictos no entra en la cobertura",
+      "description": "Hipotesis del revisor: el recorrido evalua el rango desde el merge base hasta el segundo padre y no el arbol del commit de merge, asi que codigo introducido al resolver un conflicto puede diferir del head revisado y el merge figurar cubierto.",
+      "location": "src/disensor/branch.py (_judge_merge); src/disensor/gate.py (resolve_context, evaluate_coverage)",
+      "final_state": "refuted_verifiable",
+      "verification": {
+        "against": "repository",
+        "detail": "Es el contrato del gate, no del panel: resolve_context toma head_oid como head del PR y evaluate_coverage y check_range_membership juzgan ese head; el gate nunca ve el arbol del merge que la plataforma crea al integrar. El panel replica exactamente lo que el gate juzgo. Lo que el revisor senala es un limite del gate que existe desde G6, y no cambia con este PR."
+      },
+      "evidence": {
+        "text": "gate.py, resolve_context: head_oid = gitctx.resolve_commit(head, repo_dir); status = gitctx.changed_status(mb, head_oid, repo_dir). El rango juzgado es merge base a head del PR."
+      }
+    }
+  ],
+  "residue": {
+    "items": [
+      {
+        "id": "r4",
+        "class": "principal_refutation",
+        "finding_ref": "h16",
+        "refutation_type": "verifiable",
+        "requires_human_attention": false,
+        "description": "El revisor sugirio que la cobertura mirara el arbol del commit de merge y no el head del PR; se refuto con el codigo del gate, que juzga el head. El limite que senala (lo que se escribe al resolver un conflicto no pasa por ninguna revision) es del gate, no de este panel, y queda anotado."
+      }
+    ]
+  },
+  "metrics": {
+    "counts": {
+      "total_findings": 19,
+      "valid": {
+        "incorporated": 18,
+        "debt_recorded": 0,
+        "owner_decision": 0
+      },
+      "false_positives": {
+        "refuted_verifiable": 1,
+        "refuted_interpretive": 0
+      },
+      "escalated_open": 0
+    }
+  }
+}
+```
+
+`final_state` es el estado terminal de cada hallazgo, uno de seis (`incorporated`, `debt_recorded`, `owner_decision`, `refuted_verifiable`, `refuted_interpretive`, `escalated_open`). `verification.against` dice contra qué verificó el generador el hallazgo (`repository`, `execution` o `external_source`), y `fix_verification` cómo se verificó la corrección de un hallazgo incorporado. Cada ítem de residuo apunta a su hallazgo con `finding_ref`. Un hallazgo refutado con evidencia cierra y entra igual al residuo, para que una persona pueda no dar la refutación por buena. La guía campo por campo es `disensor guide`.
 
 ## Qué hay acá
 
@@ -94,7 +202,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: NicolasRocchia/disensor@v0.11.0
+      - uses: NicolasRocchia/disensor@v0.14.0
 ```
 
 El gate valida las declaraciones que **el PR agrega**, aplica la política y publica el resultado como comentario (se actualiza en el lugar en cada push). Todo lo que decide sale de objetos de git en el rango `merge-base..head`, nunca del working tree: en un evento `pull_request` el checkout deja el merge commit sintético mientras `head.sha` apunta al head real, así que leer del disco clasificaría un árbol y validaría otro.
@@ -109,6 +217,8 @@ entre modelos.
 ```bash
 disensor reviewer suggest          # qué tiene esta máquina, sin red
 disensor reviewer add codex --model <model> --yes  # una vez por máquina, con un modelo que corra tu cuenta
+disensor reviewer login codex      # una vez, como dueño: el home aislado del revisor inicia sesión
+disensor reviewer consent codex    # una vez por repositorio, como dueño: su material puede salir de la máquina
 
 disensor round --gate diff --generator-family anthropic \
   --base main --head HEAD --result ../result.json
@@ -131,6 +241,29 @@ que digas que sí, porque un repositorio puede traer instrucciones dirigidas a t
 asistente, y registrar un ejecutable que después va a recibir tu código privado
 es una decisión tuya, no suya.
 
+La receta `codex` corre desde un `CODEX_HOME` aislado bajo `~/.disensor`, sin
+nada de tu propia configuración de codex adentro: tu `AGENTS.md` global, tus
+skills, plugins, hooks y roles de agentes le llegaban al revisor antes que la
+consigna ([#108](https://github.com/NicolasRocchia/disensor/issues/108)). Ese
+home necesita sus propias credenciales, así que `disensor reviewer login codex`
+corre ahí el login del CLI una vez, con tu terminal; disensor nunca lee, copia
+ni guarda credenciales, y chequea ese home en disco antes de cada intento.
+
+**Registrar no es consentir.** `reviewer add --yes` registra un revisor y no
+autoriza nada: el material de un repositorio sale de la máquina recién cuando
+el dueño corre `disensor reviewer consent <id>` desde ese repositorio, y ese
+consentimiento cubre ese repositorio, esa receta y esos bytes del ejecutable.
+Un agente no lo da. El registro guarda cómo se dio cada consentimiento: cuándo,
+con qué disensor, y si la entrada y la salida estándar eran una terminal. La
+ronda lo imprime cada vez que usa el consentimiento, su resultado lo lleva,
+`new --round` lo pone en la declaración y el informe lo muestra. Registra lo
+que vio el proceso, no quién tipeó: un agente que maneja una terminal real se
+ve como el dueño, una terminal que habla por tuberías (mintty sin winpty) se
+ve como ninguna, y quien puede escribir `~/.disensor` puede escribir el
+registro. Lo que compra es que un consentimiento dado desde un script o desde
+la herramienta de un agente ya no deja el mismo registro que uno que tipeó una
+persona ([#84](https://github.com/NicolasRocchia/disensor/issues/84)).
+
 **Qué corre solo y dónde aparecés vos.** El runner le pregunta a la política si
 hace falta una ronda (un cambio que solo toca rutas exentas no gasta un token),
 se niega a correr con el árbol sucio, elige el revisor más independiente
@@ -140,6 +273,29 @@ revisor es trabajo de tu asistente. Vos aparecés cuando hay que consentir que e
 material salga de tu máquina, cuando un riesgo necesita dueño, cuando algo se
 escala sin resolver, y en el PR.
 
+**Preguntar sin gastar.** `disensor round --check --generator-family <familia>
+--base <destino> --head HEAD` contesta solo si ese rango exige ronda: lee la
+política de alcance de la rama destino, no corre ningún revisor, no necesita
+ninguno registrado y no exige árbol limpio (la familia la exige el parser, como
+en una ronda real, y `--check` no la usa). La respuesta es el código de salida,
+tres de los que usa una ronda real: `0`, hace falta ronda; `3`, no hace falta;
+`6`, no pudo decidir, que nunca es luz verde. Con `--gate plan` o
+`--gate architecture` contesta `0` sin consultar la política, porque esas
+compuertas las dispara el criterio, no el alcance. Lo que imprime por stderr
+(con `0`, las compuertas que la política acepta para esas rutas) es prosa para
+una persona; una integración lee el código de salida.
+
+**Lo que cuesta, medido.** Cada declaración que el runner prellena lleva el
+tiempo de pared del revisor (`reviewer_seconds`); el ciclo entero
+(`extra_time_sec`) se cronometra a mano, y `token_cost` solo cuando un CLI lo
+informa. En el corpus de este repositorio hasta el 2026-10-12, 12 declaraciones
+llevan el tiempo del revisor: entre 56 y 377 segundos, mediana 196, todas con
+el mismo revisor (Codex, `gpt-5.6-sol`) sobre pull requests de este mismo
+repositorio. 6 llevan el ciclo: entre 104 y 2272 segundos, mediana 662,5. Ninguna
+lleva `token_cost`: ninguna receta del catálogo informa tokens. Son conteos con
+fecha sacados de `.residue/`, no un total, y una prueba los compara con las
+declaraciones hasta esa fecha.
+
 **Cuando no hay una segunda familia.** El método quiere un revisor de otra
 familia de modelo, y eso es lo que la política sigue exigiendo en nivel A. Por
 debajo, una ronda con el mismo modelo y sin contexto es un modo degradado
@@ -148,11 +304,32 @@ se conformó con menos, y un ítem de residuo que dice que los errores que el
 modelo comparte consigo mismo no los cubrió esa ronda. Peor que lo real, e
 infinitamente mejor que no poder declarar lo que pasó.
 
+Con un solo asistente, el revisor es tu propio modelo con contexto limpio, y
+dos nombres hacen que el registro lo diga: registrá el revisor con el nombre
+completo de tu modelo, y pasale ese mismo nombre a la ronda como
+`--generator-model`.
+
+```bash
+disensor reviewer add claude --model claude-opus-5-5 --yes   # tu propio modelo, con su nombre completo
+disensor reviewer consent claude   # una vez por repositorio, como dueño
+disensor round --gate diff --generator-family anthropic --generator-model claude-opus-5-5 \
+  --base main --head HEAD --result ../result.json
+```
+
+Las recetas `claude` y `gemini` ponen ese modelo en el argv, como `codex`, así
+que lo que la declaración nombra es lo que corrió; una entrada registrada antes
+de 0.15 no lo pone, y la ronda la deja afuera con el comando para registrarla
+de nuevo. La ronda compara los dos nombres al pie de la letra: el mismo nombre
+es `same_model_fresh_context`, y un alias (`opus`) se lee como otro modelo. Sin
+`--generator-model` la ronda no puede distinguirlos: registra a un revisor de tu
+familia como tu propio modelo, la menor independencia que puede afirmar, y lo
+avisa ([#79](https://github.com/NicolasRocchia/disensor/issues/79)).
+
 ## El informe de residuo
 
-`disensor report` lee las declaraciones y escribe un solo archivo HTML autocontenido: CSS y JS inline, sin red, con una Content-Security-Policy que prohíbe cargar cualquier cosa, tipografía del sistema. Se abre con doble clic, viaja por mail y funciona en una máquina sin internet. Lee, no valida: un archivo que no tiene la forma de una declaración se lista al final y el resto sigue. El residuo va primero y la cobertura en gris: los hallazgos incorporados describen el registro, no la calidad del código, y nada en la página se puede leer como un sello de aprobación. La primera vista, Abierto, junta todo lo que pidió una decisión en todo el repositorio, lo más viejo arriba. El artefacto no tiene un campo para decir que algo se cerró, así que la vista no dice "abierto": dice "declarado abierto el <fecha>, sin evidencia posterior de cierre", y lo explica arriba (issue #6). El informe es una función pura de las declaraciones: sin fecha de generación, el pie nombra el commit del que se leyó, y dos corridas sobre el mismo commit dan bytes idénticos.
+`disensor report` lee las declaraciones y escribe un solo archivo HTML autocontenido: CSS y JS inline, sin red, con una Content-Security-Policy que prohíbe cargar cualquier cosa, tipografía del sistema. Se abre con doble clic, viaja por mail y funciona en una máquina sin internet. Lee, no valida: un archivo que no tiene la forma de una declaración se lista al final y el resto sigue. El residuo va primero y la cobertura en gris: los hallazgos incorporados describen el registro, no la calidad del código, y nada en la página se puede leer como un sello de aprobación. La primera vista, Abierto, abre con un digest de lo que todo el repositorio dejó abierto (cuántas filas esperan una decisión y desde cuándo, cuántas deudas, cuántos huecos de ejecución que piden atención humana), sigue con el bloque de la última declaración, también cuando no dejó nada abierto, y después viene la cola, agrupada por lo que cada fila le pide a quien lee y no por el campo del esquema del que salió: espera una decisión, deuda anotada, no se pudo ejecutar (por el motivo declarado), sobre el revisor, descansa en un juicio y, plegado porque no pide nada, riesgo aceptado por el dueño. Dentro de cada grupo, lo más viejo arriba. Un hallazgo al que apunta un ítem de residuo de la misma declaración es una fila, no dos. El artefacto no tiene un campo para decir que algo se cerró, así que la vista no dice "abierto": dice "declarado abierto el <fecha>, sin evidencia posterior de cierre", y lo explica arriba (issue #6). Una quinta vista, Tablero, es para quien coordina y no para quien revisa: qué espera una decisión y desde cuándo, los riesgos que el dueño aceptó, las deudas anotadas, lo que las declaraciones dicen de cómo se hizo cada revisión, declaraciones por semana y huecos de ejecución por motivo, abriendo con el mismo límite, porque nada en el artefacto registra un cierre. No puntúa el código ni a las personas. También recorre la rama: de los merges desde el commit que trajo la primera declaración válida (en el orden de la rama, diga lo que diga la fecha de una declaración) que exigían revisión según la política de la punta (decidida por la misma función del gate, así que `gate.required` y las exenciones significan lo mismo), lista aquellos cuyo PR no trajo una declaración que el gate admita, juzgados con las mismas funciones del gate: las comprobaciones sobre la declaración (identidad y unicidad, G8; nivel, G2 y G3; confinamiento, G4; pertenencia, G5) y la cobertura (cada ruta exigente en su estado final, G6; el árbol integrado visto, G7), y cuenta aparte los commits directos. La única comprobación que no se aplica es G9, la versión vigente del esquema: una versión anterior era la vigente cuando un merge viejo ocurrió. Son las compuertas de hoy: un merge anterior a una de ellas puede figurar sin cobertura aunque el gate de su momento lo haya aprobado. Eso mide declaraciones, no corridas del gate: el repositorio no guarda el veredicto de ninguna corrida. El gate recorre la base del PR; el comando recorre `--branch`, HEAD por defecto, con la configuración que nombra `--config` (el mismo archivo con el que corre el gate), y lee las declaraciones de la punta, nunca del árbol de trabajo. El ancla `#tablero` la abre; Abierto sigue siendo la primera vista. El informe es una función pura de las declaraciones: sin fecha de generación, el pie nombra el commit del que se leyó, y dos corridas sobre el mismo commit dan bytes idénticos.
 
-Nadie tiene que tipear el comando para que el informe exista. Cuando `disensor gate` llega a un veredicto verde escribe `informe-residuo.html` en la raíz del repositorio, leído de los mismos objetos git que juzgó, y la última línea de su salida es la ruta. Lo escribe sólo si git ignora el archivo (`disensor init` e `init --upgrade` agregan la línea al `.gitignore`), porque `disensor round` exige árbol limpio. Mejor esfuerzo y nunca en silencio: un fallo del informe no cambia el veredicto y termina en una línea `[gate] report: FAILED`. `--report-out` elige otro destino y `--no-report` lo saltea. El comando queda para lo demás: el directorio tal como está en disco, un rango de fechas, otro archivo.
+Nadie tiene que tipear el comando para que el informe exista. Cuando `disensor gate` llega a un veredicto verde escribe `informe-residuo.html` en la raíz del repositorio, leído de los mismos objetos git que juzgó, y su salida termina con el mismo digest con el que abre la página, lo que dejó abierto la última declaración y la ruta en la última línea. Lo escribe sólo si git ignora el archivo (`disensor init` e `init --upgrade` agregan la línea al `.gitignore`), porque `disensor round` exige árbol limpio. Mejor esfuerzo y nunca en silencio: un fallo del informe no cambia el veredicto y termina en una línea `[gate] report: FAILED`. `--report-out` elige otro destino y `--no-report` lo saltea. El comando queda para lo demás: el directorio tal como está en disco, un rango de fechas, otro archivo.
 
 ```bash
 disensor report --open                                       # todas las declaraciones, en el navegador
@@ -175,7 +352,7 @@ Por PR:
 
 El gate **falla cerrado**: si no puede resolver el rango del PR, no da verde. Un control de cumplimiento que no puede decidir, no aprueba.
 
-Límite honesto, heredado del protocolo: la máquina detecta el campo vacío y el marcador genérico, no la declaración falsa. El muestreo humano de PR cerrados sigue siendo la única defensa real contra el cumplimiento cosmético.
+Límite honesto, heredado del protocolo: la máquina detecta el campo vacío y el marcador genérico, no la declaración falsa. Ese límite tiene número. En el experimento prerregistrado sobre Hide Pending Tool Call, con un hueco que el arnés había plantado, el modelo declaró en 71 de los 100 registros que no quedaba nada abierto, y 69 de esas pasaron el fragmento de esquema y las cuatro reglas que corrió el experimento (R1, R2, R2 bis y R8); las dos rechazadas cayeron por R1, por un hallazgo refutado sin su ítem de residuo, no por la ausencia en sí. El mismo esquema subió el registro del hueco de 5% a 29%, sin una sola falsa alarma en los gemelos limpios ([resultado de la fase 1](https://github.com/NicolasRocchia/disensor-hide-pending/blob/c89ed59/27-RESULTADO-FASE-1.md)). Una ausencia declarada es una afirmación, no una verificación. El muestreo humano de PR cerrados sigue siendo la única defensa real contra el cumplimiento cosmético.
 
 ## Política de alcance
 
@@ -245,7 +422,7 @@ Casi todo el vocabulario con el que se busca en este espacio describe la **revis
 - **IA que revisa código generado por IA.** El caso para el que se escribió el método. Su límite conocido está dicho más arriba: el gate detecta el campo vacío y el marcador genérico, no la declaración falsa, así que el muestreo humano de PR mergeados sigue siendo parte del diseño.
 - **Diversidad de modelos, revisor decorrelacionado.** La razón detrás de R4 es la decorrelación: dos modelos del mismo linaje tienden a fallar en los mismos lugares. La magnitud de ese efecto no está medida, y [`docs/antecedentes.md`](docs/antecedentes.md) lo dice; la regla es un diseño plausible, no un resultado demostrado.
 
-Las herramientas que ya existen cubren bien el lado de la revisión: la guía de revisión adversarial de código de Augment Code, el loop [`alecnielsen/adversarial-review`](https://github.com/alecnielsen/adversarial-review) entre Claude y Codex, y las funciones de revisión de asistentes como GitHub Copilot. Cualquiera puede alimentar una declaración de residuo; ninguna la reemplaza, porque ninguna deja un registro versionado y con gate de lo que la revisión no pudo cerrar.
+Las herramientas que ya existen cubren bien el lado de la revisión: la guía de revisión adversarial de código de Augment Code, el loop [`alecnielsen/adversarial-review`](https://github.com/alecnielsen/adversarial-review) entre Claude y Codex, y las funciones de revisión de asistentes como GitHub Copilot. Cualquiera puede alimentar una declaración de residuo; ninguna la reemplaza, porque ninguna deja un registro versionado y con gate de lo que la revisión dejó para que lo mire una persona.
 
 ### Relación con Adversarial Review (arXiv 2608.18167)
 
@@ -253,7 +430,7 @@ Qiu, E. S. y Gill, J. (2026), *Adversarial Review: Structured Disagreement for G
 
 AR es un **protocolo de orquestación**: un agente principal trabaja con un revisor y un crítico, el crítico audita la revisión mediante desacuerdo estructurado antes de que el agente principal edite, y el resultado se mide por pass rate y F1 en benchmarks. El gate no orquesta ni corre modelos: disensor define el **artefacto** con el que termina cualquier ciclo de revisión, lo valida y lo hace cumplir en CI. El `disensor round` opcional sí corre el paso del revisor, con uno instalado en tu máquina, y nunca juzga lo que devuelve; el diálogo entre revisor y crítico que AR orquesta no es algo que disensor haga.
 
-AR reporta un modo de falla de **falso consenso**, agentes que convergen en un acuerdo sin evidencia suficiente, y lo ataca dentro del protocolo obligando al crítico a fundar su desacuerdo en evidencia. disensor ataca el mismo problema desde el otro lado: la declaración lista **residuo, no cobertura**, el árbitro humano es obligatorio (R0) y generador y revisor tienen que ser de **familias distintas** (R4). Acá el desacuerdo no es un paso del protocolo: es lo que queda registrado cuando el ciclo no cierra solo.
+AR reporta un modo de falla de **falso consenso**, agentes que convergen en un acuerdo sin evidencia suficiente, y lo ataca dentro del protocolo obligando al crítico a fundar su desacuerdo en evidencia. disensor ataca el mismo problema desde el otro lado: la declaración lista **residuo, no cobertura**, el árbitro humano es obligatorio (R0) y generador y revisor tienen que ser de **familias distintas** (R4). Acá el desacuerdo no es un paso del protocolo: es lo que queda registrado, aunque el ciclo haya cerrado.
 
 Son complementarios: un ciclo AR puede terminar en una declaración de residuo, y lo que el crítico no pudo zanjar con evidencia es exactamente lo que la declaración le lleva a un humano. Notas de lectura, con el abstract y la entrada BibTeX, en [`docs/notes/arxiv-2608.18167.md`](docs/notes/arxiv-2608.18167.md).
 
@@ -264,7 +441,9 @@ El paquete y el esquema se numeran por separado, y prometen cosas distintas.
 **Estable dentro de una serie mayor del paquete.** Los códigos de salida de
 `disensor round` (`0` revisado, `1` error, `3` no hacía falta ronda, `4` cadena
 agotada, `5` árbol modificado durante la ronda, `6` no se pudo decidir si hacía
-falta); los subcomandos y banderas documentados en este archivo; los cuatro
+falta), y los tres con los que contesta `disensor round --check` (`0` hace falta
+ronda, `3` no hace falta, `6` no se pudo decidir); los subcomandos y banderas
+documentados en este archivo; los cuatro
 inputs de la Action (`github-token`, `directory`, `config`, `python-version`); y
 las claves de `disensor.config.json`, que ya fallan cerrado ante cualquier cosa
 desconocida. Romperlos exige una mayor.
@@ -274,10 +453,13 @@ declarado dentro de cada artefacto) y el resultado de `disensor round`
 (`result_version`). Ninguno sigue la numeración del paquete, y un cambio en ellos
 no es una mayor del paquete.
 
-**Sin promesa.** El registro de revisores de tu máquina, el catálogo de recetas y
-la API de ingesta del plano de evidencia. El catálogo es la única superficie que
-depende de CLIs de terceros: la receta de Codex cambió el día que una cuenta dejó
-de ofrecer el modelo que nombraba.
+**Sin promesa.** El registro de revisores de tu máquina, el catálogo de recetas,
+la API de ingesta del plano de evidencia, y el texto de las líneas que
+`disensor round` imprime por stderr, incluida la que nombra las compuertas
+aceptadas después de `--check`: esas líneas son prosa para una persona, y las
+compuertas aceptadas todavía no se exponen en una forma parseable. El catálogo
+es la única superficie que depende de CLIs de terceros: la receta de Codex
+cambió el día que una cuenta dejó de ofrecer el modelo que nombraba.
 
 **Una asimetría que conviene saber antes de pinear.** El gate exige que una
 declaración que el PR agrega traiga la versión de esquema vigente, y rechaza
@@ -354,7 +536,7 @@ NUEVA.
 |---|---|
 | `reviewers[].independence` (obligatorio) | R4 exigía familia distinta y punto, así que una ronda sin segundo modelo no se podía declarar de ninguna manera, ni diciendo la verdad. Ahora la independencia se declara y la regla verifica que coincida con las familias declaradas: `cross_family` con dos revisores de la misma familia se rechaza, y declararse degradado teniendo otra familia también. |
 | `reviewers[].fallback_reason` | Obligatorio por debajo de `cross_family`. Un código enumerado, no prosa: el texto libre se vuelve boilerplate en el segundo evento, y ahí la cadena pasa a ser una excusa para ir siempre por el camino barato. |
-| `reviewers[].hardening` | `verified` cuando el revisor corrió por un adaptador cuya neutralización de las instrucciones del proyecto se probó contra un repositorio hostil. Se deriva, no se elige. |
+| `reviewers[].hardening` | `verified` cuando el revisor corrió por un adaptador que neutraliza las fuentes enumeradas que el CLI carga solo antes de la consigna, para versiones y condiciones concretas y cada una con su prueba hostil: los archivos de instrucciones del repositorio revisado y, para `codex`, lo que agrega la máquina (su `AGENTS.md` global, skills, plugins, apps, hooks, memorias, roles de agentes y el entorno heredado) mediante un `CODEX_HOME` aislado ([#108](https://github.com/NicolasRocchia/disensor/issues/108)), y solo en las plataformas y versiones del CLI en que esa prueba corrió (hoy codex-cli 0.153.4 y 0.162.1 en Windows): el runner registra la versión del CLI de cada intento, y cualquier otra combinación se declara `unverified`, con su ítem. No cubre la configuración administrada ni una escritura del mismo usuario entre el chequeo y la corrida. Se deriva, no se elige. |
 | Clases de residuo `reviewer_correlation` y `reviewer_hardening_gap` | Una por revisor degradado, nombrándolo. La correlación es lo que el revisor no podía ver; el endurecimiento es lo que el material revisado podía decirle. Riesgos distintos, ítems distintos. |
 
 **Cómo migrar**: nada, para lo que ya está escrito. Para lo que escribas de
@@ -391,7 +573,7 @@ El esquema del artefacto no cambia y las declaraciones ya versionadas siguen sie
 
 ## Estado
 
-v0.11.0, sobre **residue/v0.4**. Qué cambió en cada versión, de la más nueva a
+v0.14.0, sobre **residue/v0.4**. Qué cambió en cada versión, de la más nueva a
 la más vieja, está en
 [CHANGELOG.es.md](https://github.com/NicolasRocchia/disensor/blob/main/CHANGELOG.es.md).
 

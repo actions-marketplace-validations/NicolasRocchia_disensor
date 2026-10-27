@@ -50,7 +50,11 @@ def resultado_de(repo: Path, informe: Path, **cambios) -> dict:
         "repository": "github.com/ejemplo/repo",
         "anchors": {"target_tip_oid": head, "merge_base_oid": head, "head_oid": head},
         "observed": {
-            "attempts": [{"id": "codex", "outcome": "ok", "independence": "cross_family"}],
+            # El intento exitoso registra la politica de aislamiento que el
+            # runner aplico (#108): sin ese dato, `verified` no se conserva.
+            "attempts": [{"id": "codex", "outcome": "ok", "independence": "cross_family",
+                          "isolation": "codex_home/1", "cli_version": "0.153.4",
+                          "certified": True}],
             "report_path": str(informe),
             "report_hash": "sha256:" + hashlib.sha256(informe.read_bytes()).hexdigest(),
             "tree_unchanged": True,
@@ -196,7 +200,7 @@ def test_the_observed_data_travels_in_the_extension_space(repo: Path, informe: P
     a = from_round(resultado_de(repo, informe), "diff", "B", "full", repo)
     ext = a["extensions"]["dev.disensor.round"]
     assert set(ext) == {"result_version", "pack_hash", "report_hash"}
-    assert ext["result_version"] == 2
+    assert ext["result_version"] == 4
     assert ext["pack_hash"].startswith("sha256:")
     assert ext["report_hash"].startswith("sha256:")
 
@@ -215,6 +219,25 @@ def test_a_v1_result_is_refused_with_the_reason(repo: Path, informe: Path):
     """
     r = resultado_de(repo, informe, result_version="disensor/round-result/v1")
     with pytest.raises(RoundMismatch, match="v1 round.*Run the round again"):
+        from_round(r, "diff", "B", "full", repo)
+
+
+def test_a_v2_result_is_refused_with_the_reason(repo: Path, informe: Path):
+    """El preambulo del paquete cambio (#91): un resultado v2 lleva un pack_hash
+    de una forma que este disensor ya no arma, y no se convierte: se corre de
+    nuevo, como el v1."""
+    r = resultado_de(repo, informe, result_version="disensor/round-result/v2")
+    with pytest.raises(RoundMismatch, match="v2 round.*Run the round again"):
+        from_round(r, "diff", "B", "full", repo)
+
+
+def test_a_v3_result_is_refused_with_the_reason(repo: Path, informe: Path):
+    """El confinamiento del paquete cambio (#88): dice como correr la suite sin
+    dejar nada nuevo adentro del checkout. Un resultado v3 lleva un pack_hash
+    de una forma que este disensor ya no arma, y no se convierte: se corre de
+    nuevo, como el v1 y el v2."""
+    r = resultado_de(repo, informe, result_version="disensor/round-result/v3")
+    with pytest.raises(RoundMismatch, match="v3 round.*Run the round again"):
         from_round(r, "diff", "B", "full", repo)
 
 
@@ -306,3 +329,174 @@ def test_the_declared_generator_travels_from_the_round(tmp_path, monkeypatch):
     # Y sin ronda el modelo se pide en vez de afirmarse.
     m = template("diff", "B", "full", tmp_path)
     assert m["actors"]["generator"]["model"].startswith("FILL_IN")
+
+
+def test_the_reviewers_seconds_travel_when_the_runner_timed_them(repo: Path, informe: Path):
+    """El tiempo de pared del revisor es lo unico del costo de la ronda que el
+    runner ve, y viaja como numero en la extension. No es `extra_time_sec`:
+    ese es el ciclo de punta a punta y solo la persona lo puede medir, asi que
+    la plantilla no lo prellena ni con el piso (#98)."""
+    r = resultado_de(repo, informe, observed={"attempts": [
+        {"id": "gemini", "outcome": "failed", "seconds": 40, "independence": "cross_family"},
+        {"id": "codex", "outcome": "ok", "seconds": 137, "independence": "cross_family"},
+    ]})
+    a = from_round(r, "diff", "B", "full", repo)
+    assert a["extensions"]["dev.disensor.round"]["reviewer_seconds"] == 137
+    assert "extra_time_sec" not in a["metrics"]
+
+
+def test_a_result_timed_before_98_carries_no_seconds(repo: Path, informe: Path):
+    """Un resultado v3 guardado antes del cambio no trae la medida, y la
+    extension no la inventa: la clave no va."""
+    a = from_round(resultado_de(repo, informe), "diff", "B", "full", repo)
+    assert "reviewer_seconds" not in a["extensions"]["dev.disensor.round"]
+
+
+def test_only_the_successful_attempts_seconds_count(repo: Path, informe: Path):
+    r = resultado_de(repo, informe, observed={"attempts": [
+        {"id": "codex", "outcome": "failed", "seconds": 40, "independence": "cross_family"},
+        {"id": "codex", "outcome": "ok", "seconds": True, "independence": "cross_family"},
+    ]})
+    a = from_round(r, "diff", "B", "full", repo)
+    assert "reviewer_seconds" not in a["extensions"]["dev.disensor.round"]
+
+
+# --- La evidencia de la politica de aislamiento (#108) ---------------------------
+
+def test_verified_needs_the_isolation_evidence_of_the_recipe(repo: Path, informe: Path):
+    """Un resultado de un runner anterior declara `verified` sin haber aislado
+    nada: no se convierte, se degrada, con su item diciendo por que."""
+    from disensor.template import FILL_HARDENING_EVIDENCE
+
+    sin_evidencia = resultado_de(repo, informe, observed={
+        "attempts": [{"id": "codex", "outcome": "ok", "independence": "cross_family"}],
+    })
+    a = from_round(sin_evidencia, "diff", "B", "full", repo)
+    r = a["actors"]["reviewers"][0]
+    assert r["hardening"] == "unverified"
+    items = a["residue"]["items"]
+    assert [i["class"] for i in items] == ["reviewer_hardening_gap"]
+    assert items[0]["description"] == FILL_HARDENING_EVIDENCE
+
+    otra_politica = resultado_de(repo, informe, observed={
+        "attempts": [{"id": "codex", "outcome": "ok", "independence": "cross_family",
+                      "isolation": "codex_home/0"}],
+    })
+    r = from_round(otra_politica, "diff", "B", "full", repo)["actors"]["reviewers"][0]
+    assert r["hardening"] == "unverified"
+
+
+def test_a_verified_claim_for_a_reviewer_outside_the_catalogue_is_not_kept(repo: Path, informe: Path):
+    ajeno = resultado_de(repo, informe, declared={"reviewer_id": "propio", "hardening": "verified"},
+                         observed={"attempts": [{"id": "propio", "outcome": "ok",
+                                                 "independence": "cross_family",
+                                                 "isolation": "codex_home/1"}]})
+    a = from_round(ajeno, "diff", "B", "full", repo)
+    assert a["actors"]["reviewers"][0]["hardening"] == "unverified"
+    assert [i["class"] for i in a["residue"]["items"]] == ["reviewer_hardening_gap"]
+
+
+def test_the_reviewer_and_its_item_come_from_one_value(repo: Path, informe: Path):
+    """Consultado dos veces, el revisor podia decir `verified` mientras el item
+    se abria, o al reves (ronda 2 del plan de #108)."""
+    for observado in (
+        {"attempts": [{"id": "codex", "outcome": "ok", "independence": "cross_family",
+                       "isolation": "codex_home/1", "certified": True}]},
+        {"attempts": [{"id": "codex", "outcome": "ok", "independence": "cross_family"}]},
+    ):
+        a = from_round(resultado_de(repo, informe, observed=observado), "diff", "B", "full", repo)
+        valor = a["actors"]["reviewers"][0]["hardening"]
+        items = a.get("residue", {}).get("items", [])
+        abierto = any(i["class"] == "reviewer_hardening_gap" for i in items)
+        assert abierto == (valor == "unverified")
+
+
+def test_the_fallback_keeps_every_failure_and_never_guesses_a_quota(repo: Path, informe: Path):
+    """Antes se quedaba con el primer fallo y mandaba lo desconocido a
+    `quota_exhausted`, que el runner nunca observa: un fallo de contexto en
+    segundo lugar desaparecia de la declaracion."""
+    degradado = resultado_de(
+        repo, informe,
+        declared={"independence": "same_family_distinct_model"},
+        observed={"attempts": [
+            {"id": "gemini", "outcome": "no_consent", "detail": "not authorised"},
+            {"id": "codex", "outcome": "context_unverified",
+             "detail": "managed codex configuration at C:/ProgramData/OpenAI/Codex"},
+            {"id": "mio", "outcome": "ok", "independence": "same_family_distinct_model"},
+        ]},
+    )
+    revisor = from_round(degradado, "diff", "B", "full", repo)["actors"]["reviewers"][0]
+    razon = revisor["fallback_reason"]
+    assert razon["code"] == "reviewer_unavailable"
+    assert "gemini: no_consent" in razon["detail"]
+    assert "codex: context_unverified (managed codex configuration" in razon["detail"]
+    assert "quota" not in razon["detail"]
+
+
+def test_verified_needs_a_certified_platform_and_cli_version(repo: Path, informe: Path):
+    """La politica corrio, pero sobre una version del CLI que la prueba hostil
+    no cubrio: `verified` no se extiende solo (ronda diff 3 de #108)."""
+    from disensor.template import FILL_HARDENING_EVIDENCE
+
+    for certificado in (False, None):
+        intento = {"id": "codex", "outcome": "ok", "independence": "cross_family",
+                   "isolation": "codex_home/1", "cli_version": "0.162.1"}
+        if certificado is not None:
+            intento["certified"] = certificado
+        a = from_round(resultado_de(repo, informe, observed={"attempts": [intento]}),
+                       "diff", "B", "full", repo)
+        assert a["actors"]["reviewers"][0]["hardening"] == "unverified"
+        assert a["residue"]["items"][0]["description"] == FILL_HARDENING_EVIDENCE
+
+
+# --- La procedencia del consentimiento (#84) -------------------------------------
+
+PROCEDENCIA = {"recorded": True, "given_at": "2026-10-15T12:00:00Z", "disensor_version": "0.15.0",
+               "stdin_terminal": False, "stdout_terminal": True}
+
+
+def _con_consentimiento(repo: Path, informe: Path, consentimiento) -> dict:
+    return resultado_de(repo, informe, observed={"attempts": [
+        {"id": "gemini", "outcome": "failed", "independence": "cross_family",
+         "consent": {"recorded": True, "given_at": "2026-01-01T00:00:00Z",
+                     "disensor_version": "0.15.0", "stdin_terminal": True,
+                     "stdout_terminal": True}},
+        {"id": "codex", "outcome": "ok", "independence": "cross_family",
+         "isolation": "codex_home/1", "cli_version": "0.153.4", "certified": True,
+         "consent": consentimiento},
+    ]})
+
+
+def test_the_consent_behind_the_report_travels_to_the_declaration(repo: Path, informe: Path):
+    """El consentimiento del intento que escribio el informe, no el de otro."""
+    a = from_round(_con_consentimiento(repo, informe, PROCEDENCIA), "diff", "B", "full", repo)
+    assert a["extensions"]["dev.disensor.round"]["consent"] == PROCEDENCIA
+
+
+def test_in_the_minimized_profile_the_consent_is_opaque(repo: Path, informe: Path):
+    """La fecha y la version son texto: en el perfil minimizado la extension
+    tiene que ser opaca, y van solo los booleanos."""
+    import jsonschema
+
+    from disensor.rules import load_schema
+
+    a = from_round(_con_consentimiento(repo, informe, PROCEDENCIA), "diff", "B", "minimized", repo)
+    consentimiento = a["extensions"]["dev.disensor.round"]["consent"]
+    assert consentimiento == {"recorded": True, "stdin_terminal": False, "stdout_terminal": True}
+    esquema = load_schema("residue/v0.4")
+    opaco = {"$schema": esquema["$schema"], "$defs": esquema["$defs"], "$ref": "#/$defs/opaque_value"}
+    jsonschema.validate(a["extensions"], opaco)
+
+
+def test_a_consent_without_provenance_travels_as_such(repo: Path, informe: Path):
+    a = from_round(_con_consentimiento(repo, informe, {"recorded": False}), "diff", "B", "full", repo)
+    assert a["extensions"]["dev.disensor.round"]["consent"] == {"recorded": False}
+
+
+def test_a_hand_edited_consent_cannot_park_text_in_the_extension(repo: Path, informe: Path):
+    """Solo las claves y los tipos que esta version escribe."""
+    editado = {**PROCEDENCIA, "nota": "texto libre", "stdin_terminal": "si"}
+    a = from_round(_con_consentimiento(repo, informe, editado), "diff", "B", "full", repo)
+    assert a["extensions"]["dev.disensor.round"]["consent"] == {"recorded": False}
+    sin_forma = from_round(_con_consentimiento(repo, informe, "texto"), "diff", "B", "full", repo)
+    assert "consent" not in sin_forma["extensions"]["dev.disensor.round"]

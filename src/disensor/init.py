@@ -32,13 +32,13 @@ from pathlib import Path
 
 from . import __version__, gitctx
 from .guide import guide_text
-from .pin import PinError, pin_text, resolve_tag_commit
+from .pin import SHA40, USES, PinError, pin_text, resolve_tag_commit
 
 # Los bloques que init escribe llevan version: sin eso, una instalacion vieja
 # se queda con el procedimiento viejo para siempre, porque init conserva byte
 # por byte lo que ya existe y actualizar el paquete no cambia lo que el agente
 # lee. Con la marca, --upgrade sabe que reemplazar y que dejar quieto.
-BLOCK_VERSION = "0.11"
+BLOCK_VERSION = "0.15"
 
 CLAUDE_HEADING = "## disensor: residue declaration at event close"
 
@@ -89,11 +89,27 @@ Commit your work first. The runner will not stash for you.
 
 ## 2. Run it
 
+Note the clock before you run it. `metrics.extra_time_sec` in the declaration
+is the stopwatch of the whole cycle from this point: the reviewer's runs, your
+verification of each finding, the rewriting and the refutations, up to the
+validated declaration. It excludes the implementation and the waits for the
+owner's answers. Count it from timestamps you actually have (this moment, the
+runner's `started_at` and `finished_at`, your commits); do not estimate it, and
+leave it out if you did not time it. An absent number is honest; a guessed one
+is not.
+
 ```
 disensor round --gate diff --generator-family <your family> \\
+  --generator-model <your exact model name> \\
   --base <target branch> --head HEAD \\
   --result <path outside the repository>
 ```
+
+`--generator-model` is your exact model name, the full one and not an alias.
+It is the only thing that tells your own model reviewing you
+(`same_model_fresh_context`) from another model of your family: without it, a
+reviewer of your family is recorded as your own model, the least independence
+the round can claim, and the round warns.
 
 Read the exit code, do not guess from the text:
 
@@ -102,11 +118,14 @@ Read the exit code, do not guess from the text:
   not demand one. Go to the pull request; the gate will agree.
 - `4`: no reviewer answered. Run `disensor reviewer suggest`. The catalogue is
   a shortcut, not the list of what is allowed: ANY assistant with a command
-  line can review, whatever the vendor. Look at what this machine actually has,
-  read its `--help`, and register it. An entry outside the catalogue needs the
-  OWNER to approve it, so ask; do not approve it yourself. If the round says
-  the material of this repository was not authorised, stop there too: the
-  consent to send it out of this machine is the OWNER's, given with
+  line can review, whatever the vendor. Look at what this machine actually has
+  without running it: reading a program's `--help` is already running it, and
+  a candidate runs only after the OWNER approved it. Its name and its path are
+  enough to propose it with `disensor reviewer add`, which prints the entry in
+  full and stops; an entry outside the catalogue needs the OWNER to approve it
+  with `--yes`, so ask; do not approve it yourself. If the round says the
+  material of this repository was not authorised, stop there too: the consent
+  to send it out of this machine is the OWNER's, given with
   `disensor reviewer consent <id>`. Never run that command yourself, not even
   after the owner approved the round in the chat: ask them to run it.
 - `5`: the tree changed during the round. Do NOT declare. Tell the user what
@@ -114,9 +133,10 @@ Read the exit code, do not guess from the text:
 - `6`: could not decide whether a round was needed. Stop and report. This is
   never a green light.
 
-For a plan or an architecture decision, pass `--gate plan --material <file>`:
-that material does not live in the git range, and the scope cannot trigger it.
-Deciding that a plan crosses the impact bar is your judgement.
+For a plan or an architecture decision, pass `--gate plan --material <file>` or
+`--gate architecture --material <file>`: that material does not live in the git
+range, and the scope cannot trigger it. Deciding that a plan crosses the impact
+bar is your judgement.
 
 ## 3. Read the report and verify
 
@@ -127,30 +147,47 @@ what is real, refute what is not, with evidence.
 ## 4. If you changed anything, run the round again
 
 The rule is the freshness of the material, not the verdict of the report. If
-you incorporated even a minor finding, HEAD moved and the previous round no
-longer covers what is going to be merged. `disensor new --round` will refuse
-the stale result, which is the mechanism working, not an error to route around.
+you incorporated even a minor finding, the material moved and the previous
+round no longer covers what is going to be merged. In a diff round HEAD moved,
+and `disensor new --round` will refuse the stale result, which is the mechanism
+working, not an error to route around. In a plan or an architecture round the
+document changes and HEAD does not, so the CLI cannot tell: there, repeating
+the round is on you.
 
 ## 5. Declare
 
 ```
-disensor new --gate diff --level <A|B|C> --round <result>
+disensor new --gate <plan|diff|architecture> --level <A|B|C> --round <result>
 ```
 
+The gate is the one the round ran: a result from a plan round declared as
+`diff` is refused, because the artifact identifies the review that happened.
 It arrives prefilled with what the runner observed: reviewer, anchors, hashes,
-and the residue items that a degraded round owes. Fill in the findings with
+the reviewer's wall time as `reviewer_seconds` in the extension space, and the
+residue items that a degraded round owes. `metrics.extra_time_sec` is the
+whole cycle, not the reviewer: the stopwatch of step 2, counted from
+timestamps, or left out. Fill in the findings with
 their terminal states and the residue with what stayed open. `disensor guide`
 explains every field. Do not invent findings or states: the artifact declares
 what happened, not what should have happened.
 
-Then `disensor validate` until it says VALID, and `disensor gate --no-comment`
-green. The declaration goes in its own commit, never mixed with code.
+Then `disensor validate` until it says VALID. The declaration goes in its own
+commit, never mixed with code, and the gate reads it from that commit, not from
+the working tree: commit it first, then run
+`disensor gate --no-comment --base <target branch> --head HEAD` (outside
+GitHub Actions the range has to be given) and get it green before the pull
+request.
 
 ## 6. The pull request
 
 Its body tells the whole event: what changed, which reviewer attacked it, every
 finding and what was done with it, and what stayed open. That is what the human
 arbiter reads.
+
+Every round prints how the consent it used was given: when, with which
+disensor, and whether standard input and output were a terminal. When it says
+without an interactive terminal, or that the provenance was not recorded, the
+body says so: the owner may not be the one who gave it.
 
 ## When to stop and ask
 
@@ -394,15 +431,27 @@ def main_init(args) -> int:
 # La marca de version no alcanza para reconocer: el texto de la seccion de
 # CLAUDE.md cambio en la 0.9.2 sin que la marca dejara de decir v0.9, asi que
 # hay dos bloques "v0.9" en el mundo. Se reconocen los dos por hash, y la skill
-# de 0.9.0 a 0.10.0 tambien. Los textos exactos estan en tests/bloques/.
+# de 0.9.0 a 0.10.0 tambien. Con la marca v0.11 paso lo mismo: la skill de
+# 0.12.0 sumo el parrafo de reviewer_seconds sin cambiar la marca, asi que hay
+# dos skills "v0.11" (0.11.0, y 0.12.0 a 0.12.1) y una sola seccion de
+# CLAUDE.md. Se registraron cuando el runbook paso a pedir el cronometro del
+# ciclo (#114; la variante de 0.11.0 la cazo la ronda adversarial de ese
+# cambio). La marca v0.13 tuvo un solo texto de cada bloque, de 0.13.0 a
+# 0.14.0, y se registro cuando el runbook paso a pedir --generator-model
+# (#79). Los textos exactos estan en tests/bloques/.
 KNOWN_BLOCKS = {
     "claude": {
         "efc57db2d88bbc34bc9455b99fdb6e93033cece2d65dc3de99ddc87fedfc2e4d": "0.7",
         "48e27292f5ee748b8d01cd3e6fad34a44434885a2b080329d7f61f5d1c660d2f": "0.9",  # 0.9.0 y 0.9.1
         "f019e46fa120f33ba052934a2a3224c986a6168197f810d382b75cf8297f0462": "0.9",  # 0.9.2 a 0.10.0
+        "a17940e14b2b3cc94b04ed160ed5e32df924ad386d0ef8e7c56e1dc7701ffa07": "0.11",  # 0.11.0 a 0.12.1
+        "956ccf75ed632db2e4a68a8ee23d21ede01714482f335951e4efffeec311f9e7": "0.13",  # 0.13.0 a 0.14.0
     },
     "skill": {
         "652619d1d7a5906f13f8f476ec883c6acf4c047b5398640bd8ab06806e06db9a": "0.9",  # 0.9.0 a 0.10.0
+        "dd6ff218e83e61a7abf484dc626138b8ff004433bd6fcd35ca17950536159449": "0.11",  # 0.11.0
+        "b32e021113e0ec359ee700440b823d60deaa483dce89f29a0ea5650a100aa31e": "0.11",  # 0.12.0 a 0.12.1
+        "d9749a1259a80c4d9cfd0f1ef3a2fd468728f8b75ae5936d5eb2e262e3022796": "0.13",  # 0.13.0 a 0.14.0
     },
 }
 
@@ -543,20 +592,60 @@ def _upgrade_workflow(root: Path, report: list[str]) -> None:
     path = root / ".github" / "workflows" / "disensor.yml"
     if not path.exists():
         return
+    rel = path.relative_to(root)
     texto = path.read_bytes().decode("utf-8")
-    if f"@v{__version__}" in texto:
-        report.append(f"current {path.relative_to(root)}")
-        return
+    # Un workflow que quedo en el TAG de esta version (init sin red) no esta
+    # al dia: un tag se puede mover, y el README exige el pin por SHA. Antes
+    # se informaba `current` y se volvia sin resolver nada, asi que esa
+    # instalacion seguia en el tag aunque ahora hubiera red, y sin el aviso
+    # que manda a `disensor pin` (#121).
+    en_tag_actual = f"@v{__version__}" in texto
     try:
         sha = resolve_tag_commit(__version__)
     except PinError as exc:
-        report.append(
-            f"WARNING {path.relative_to(root)}: the pinned gate is older than this CLI, and it "
-            f"will reject the schema this version emits. Could not resolve the new pin ({exc}) "
-            f"Run `disensor pin` when you have network"
-        )
+        if en_tag_actual:
+            report.append(
+                f"WARNING {rel}: still on tag v{__version__}, not pinned to its commit SHA. "
+                f"Could not resolve it ({exc}) Run `disensor pin` when you have network"
+            )
+        elif _pinned_to_current(texto):
+            # Avisar que el gate es mas viejo que el CLI, y que va a rechazar
+            # el esquema, era falso para el estado final que init y pin
+            # producen (ronda 1 de #121). Pero el comentario lo escribe pin y
+            # lo edita cualquiera, y un SHA copiado a mano puede estar mal
+            # (pin.py): sin red nadie confirma que ese commit sea el del tag,
+            # asi que no se informa `current`, se avisa que esta sin verificar
+            # y se manda a pin (ronda 2 de #121).
+            report.append(
+                f"WARNING {rel}: pinned by SHA with the `# v{__version__}` comment, but nothing "
+                f"offline confirms that commit is the one tag v{__version__} points at ({exc}) "
+                f"Run `disensor pin` when you have network to confirm it"
+            )
+        else:
+            report.append(
+                f"WARNING {rel}: the pinned gate is older than this CLI, and it "
+                f"will reject the schema this version emits. Could not resolve the new pin ({exc}) "
+                f"Run `disensor pin` when you have network"
+            )
         return
     nuevo, matches = pin_text(texto, sha, __version__)
-    if matches:
-        path.write_bytes(nuevo.encode("utf-8"))
-        report.append(f"upgraded {path.relative_to(root)} (gate pinned to {__version__})")
+    if not matches:
+        return
+    if nuevo == texto:
+        report.append(f"current {rel} (pinned to {sha}, the commit of tag v{__version__})")
+        return
+    path.write_bytes(nuevo.encode("utf-8"))
+    report.append(f"upgraded {rel} (pinned to {sha}, the commit of tag v{__version__})")
+
+
+def _pinned_to_current(texto: str) -> bool:
+    """A `uses:` line with a 40-hex SHA and the `# v<this version>` comment `pin` writes.
+
+    Syntax only: the comment is editable metadata, so this says what the line
+    claims, never that the SHA is the commit of that tag. Only the resolved tag
+    can say that, and offline the caller reports the claim as unverified.
+    """
+    for m in USES.finditer(texto):
+        if SHA40.fullmatch(m.group("ref")) and m.group("tail").strip() == f"# v{__version__}":
+            return True
+    return False

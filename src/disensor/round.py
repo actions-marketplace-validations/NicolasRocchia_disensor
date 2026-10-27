@@ -32,15 +32,19 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import __version__, gitctx, programs
+from . import __version__, codex_home, gitctx, programs
 from .brief import brief_text, hash_of
 from .gate import GateFailure, classify_requirement, resolve_context
 from .pack import canonical_pack_text, deliver, material_hash, pack_hash, read_material
 from .reviewers import (
     CATALOG,
     ReviewerError,
+    consent_record,
+    describe_consent,
     executable_fingerprint,
     has_consent,
     load_registry,
@@ -49,11 +53,18 @@ from .reviewers import (
 # v2: `pack_hash` es canonico. El v1 hasheaba el paquete tal como se entrego,
 # con la ruta local del worktree, la rama y la ruta temporal del informe
 # adentro, asi que nadie fuera de esa maquina podia recomputarlo (#73).
+# v3: el preambulo distingue destinatario (#91). v4: el preambulo dice como
+# correr la suite sin dejar nada nuevo adentro del checkout, ni siquiera un
+# archivo ignorado, y que una escritura que igual ocurrio se declara (#88).
 # El ordinal FIJA LA FORMA del texto canonico: quien recomputa el hash
 # necesita esta forma y el brief que `prompt_hash` nombra, y nada mas. Si la
-# forma cambia, esto sube a v3 junto con `ROUND_RESULT_ORDINAL` en
-# template.py; el golden de tests/test_pack.py rompe si se cambia una sola.
-RESULT_VERSION = "disensor/round-result/v2"
+# forma cambia, esto sube junto con `ROUND_RESULT_ORDINAL` en template.py;
+# el golden de tests/test_pack.py rompe si se cambia una sola.
+# Los tiempos observados por intento (#98) no tocan la forma del paquete: son
+# campos aditivos de `observed`, y `new --round` tolera que un resultado
+# guardado antes no los traiga. Por eso no suben el ordinal. La procedencia del
+# consentimiento de cada intento (#84) tampoco, por el mismo motivo.
+RESULT_VERSION = "disensor/round-result/v4"
 
 # Codigos de salida, uno por desenlace. Un llamador automatizado no deberia
 # tener que leer prosa para saber que paso, y "no se requiere ronda" no puede
@@ -91,10 +102,18 @@ def tree_state(repo: Path) -> str:
 
 
 def independence_of(entry: dict, generator_family: str, generator_model: str) -> str:
-    """What this reviewer is, not what somebody would like it to be."""
+    """What this reviewer is, not what somebody would like it to be.
+
+    Distinct models need both names to say so. Without the generator's model
+    the round compared the reviewer's against an empty string and recorded
+    `same_family_distinct_model` for a reviewer that may have run the
+    generator's own model: more independence than anyone could show (ronda 1
+    del evento de #79). What cannot be told apart is recorded as the least
+    independence, which can be an understatement and never a false claim.
+    """
     if entry["family"] != generator_family:
         return "cross_family"
-    if entry.get("model") and entry["model"] != generator_model:
+    if entry.get("model") and generator_model and entry["model"] != generator_model:
         return "same_family_distinct_model"
     return "same_model_fresh_context"
 
@@ -104,7 +123,12 @@ ORDER = {"cross_family": 0, "same_family_distinct_model": 1, "same_model_fresh_c
 
 def _usable(entry: dict) -> bool:
     """Una entrada desactualizada no entra en la cadena: mentiria al declarar."""
-    return stale_model_entry(entry) is None
+    return stale_entry(entry) is None
+
+
+def stale_entry(entry: dict) -> str | None:
+    """Por que una entrada registrada ya no sirve, si es que no sirve."""
+    return stale_model_entry(entry) or stale_recipe_entry(entry)
 
 
 def chain_for(
@@ -161,6 +185,42 @@ def stale_model_entry(entry: dict) -> str | None:
     )
 
 
+def stale_recipe_entry(entry: dict) -> str | None:
+    """Si la receta del catalogo cambio desde que la entrada se registro.
+
+    El registro copia el argv de la receta al registrar, y la ronda corre lo que
+    el registro diga. Cuando una version endurece una receta (la de claude paso
+    a arrancar con --safe-mode), la entrada ya registrada sigue corriendo el
+    argv viejo, `reviewer add` la rechaza por repetida, y nada avisa: la
+    correccion queda instalada sin correr nunca. Degradar el endurecimiento no
+    cubre este caso, porque esa receta nunca lo tuvo.
+    """
+    if entry.get("source") != "catalog":
+        return None
+    receta = CATALOG.get(entry.get("id"))
+    if not receta:
+        return None
+    modelo = " --model <the model your account runs>" if "{model}" in receta["command"] else ""
+    if list(entry.get("command", [])) != list(receta["command"]):
+        return (
+            f"the registered entry {entry.get('id')!r} was built from a catalogue recipe that has "
+            "since changed, so it would run the old command. Register it again: "
+            f"disensor reviewer remove {entry.get('id')} && disensor reviewer add "
+            f"{entry.get('id')}{modelo}"
+        )
+    # La politica de aislamiento es parte de la receta como el argv (#108):
+    # una entrada con el comando de hoy pero sin la politica correria los
+    # flags nuevos desde el home real del dueño, y nada lo diria.
+    if receta.get("isolation") and entry.get("isolation") != receta.get("isolation"):
+        return (
+            f"the registered entry {entry.get('id')!r} predates the isolation policy "
+            f"{receta['isolation']} of its recipe, so the reviewer would run without the "
+            f"isolated home. Register it again: disensor reviewer remove {entry.get('id')} && "
+            f"disensor reviewer add {entry.get('id')}{modelo}"
+        )
+    return None
+
+
 def effective_hardening(entry: dict) -> str:
     """The hardening this entry has EARNED, not the one its file claims.
 
@@ -202,11 +262,49 @@ def effective_hardening(entry: dict) -> str:
     # haya en el directorio de trabajo de cada corrida: no ata ningun binario.
     if not esperado or not ruta or not programs.is_absolute(ruta):
         return "unverified"
+    # Y la politica de aislamiento, cuando la receta la tiene (#108): la
+    # prueba hostil de la maquina se corrio con el home aislado y el binario
+    # nativo. Una entrada sin la politica, o atada a un lanzador cuyo hash no
+    # cubre lo que corre, no la gano.
+    if receta.get("isolation"):
+        if entry.get("isolation") != receta.get("isolation"):
+            return "unverified"
+        if Path(ruta).suffix.lower() in codex_home.LAUNCHER_SUFFIXES:
+            return "unverified"
+    # Un ejecutable nombrado a mano (`reviewer add --executable`) no es el que
+    # la prueba hostil corrio: la instalacion resuelve el suyo y ese es el
+    # probado. Se registra `unverified` y se vuelve a decidir aca, porque el
+    # registro es un JSON editable.
+    if entry.get("executable_source") == "manual":
+        return "unverified"
     return "verified" if executable_fingerprint(ruta) == esperado else "unverified"
 
 
 def file_hash(path: Path) -> str:
     return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def fill_argv(
+    command: list[str], executable: str, *, package: str, report: Path, model: str
+) -> list[str]:
+    """The argv as it runs: the resolved executable, then each placeholder filled.
+
+    The hostile test (tests/test_hardening.py) runs the catalogued recipe
+    through this same function. Filling the placeholders in two places, here
+    and there, is how that test came to send the literal `{model}` to the CLI
+    (#92): what the test exercises has to be what the runner runs.
+    """
+    argv = [executable]
+    for arg in command[1:]:
+        if arg == "{report}":
+            argv.append(str(report))
+        elif arg == "{pack}":
+            argv.append(package)
+        elif arg == "{model}":
+            argv.append(model)
+        else:
+            argv.append(arg)
+    return argv
 
 
 def run_reviewer(entry: dict, package: str, report: Path, timeout: int) -> dict:
@@ -254,45 +352,80 @@ def run_reviewer(entry: dict, package: str, report: Path, timeout: int) -> dict:
                 ),
             }
 
-    argv = [executable]
-    for arg in entry["command"][1:]:
-        if arg == "{report}":
-            argv.append(str(report))
-        elif arg == "{pack}":
-            argv.append(package)
-        elif arg == "{model}":
-            argv.append(entry.get("model", ""))
-        else:
-            argv.append(arg)
+    argv = fill_argv(
+        entry["command"], executable,
+        package=package, report=report, model=entry.get("model", ""),
+    )
 
+    # El cwd lo fija el runner, nunca la entrada: un directorio fuera del
+    # repositorio. Bajo una politica de aislamiento (#108) lo fija la
+    # politica, junto con el entorno y lo que agrega al argv; si la politica
+    # no se puede aplicar, el intento termina aca con su motivo y la cadena
+    # sigue con el proximo revisor. No se corre degradado.
+    lanzamiento = codex_home.Launch(argv=argv, env=None, cwd=Path(tempfile.gettempdir()))
+    politica = entry.get("isolation")
+    if politica == codex_home.POLICY:
+        try:
+            lanzamiento = codex_home.prepare(entry["id"], argv)
+        except codex_home.Refused as exc:
+            return {"id": entry["id"], "outcome": exc.outcome, "detail": exc.detail}
+    elif politica:
+        return {
+            "id": entry["id"],
+            "outcome": "not_runnable",
+            "detail": (
+                f"the entry declares an isolation policy {politica!r} this disensor does not "
+                "know how to apply. Register the reviewer again"
+            ),
+        }
+    try:
+        intento = _run_prepared(entry, lanzamiento, package, report, timeout)
+    finally:
+        lanzamiento.cleanup()
+    intento.update(lanzamiento.observed)
+    return intento
+
+
+def _run_prepared(entry: dict, lanzamiento: codex_home.Launch, package: str, report: Path, timeout: int) -> dict:
+    """Start the reviewer as prepared and classify what came back."""
     # BYTES UTF-8 y no texto: text=True codifica en la pagina local del sistema
     # y el revisor recibe algo que no puede decodificar. Ya paso: el CLI
     # contesto "input is not valid UTF-8" y la corrida parecia un fallo del
     # revisor.
     entrada = package.encode("utf-8") if entry.get("stdin") == "pack" else None
+    # Lo unico del costo de la ronda que el runner puede medir es el tiempo de
+    # pared de este subproceso: la verificacion de cada hallazgo y la
+    # reescritura pasan en la sesion del asistente, fuera de aca. Por eso el
+    # numero viaja como observado del intento y no como `extra_time_sec`, que
+    # el esquema define de punta a punta (#98). Se mide tambien cuando el
+    # revisor falla o se pasa del tiempo: ese costo se pago igual.
+    reloj = _Stopwatch()
     try:
         out = subprocess.run(
-            argv,
-            cwd=str(Path(tempfile.gettempdir())),  # el cwd lo fija el runner
+            lanzamiento.argv,
+            cwd=str(lanzamiento.cwd),
+            env=lanzamiento.env,
             input=entrada,
             capture_output=True,
             timeout=timeout,
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return {"id": entry["id"], "outcome": "timeout", "detail": f"no answer within {timeout}s"}
+        return reloj.stamp(
+            {"id": entry["id"], "outcome": "timeout", "detail": f"no answer within {timeout}s"}
+        )
     except OSError as exc:
         return {"id": entry["id"], "outcome": "not_runnable", "detail": str(exc)}
 
     salida = (out.stdout or b"").decode("utf-8", "replace")
     error = (out.stderr or b"").decode("utf-8", "replace")
     if out.returncode != 0:
-        return {
+        return reloj.stamp({
             "id": entry["id"],
             "outcome": "failed",
             "exit_code": out.returncode,
             "detail": (error or salida)[-400:].strip(),
-        }
+        })
 
     if not report.exists() and salida.strip():
         # El revisor escribio por stdout: el informe es esa salida.
@@ -302,12 +435,50 @@ def run_reviewer(entry: dict, package: str, report: Path, timeout: int) -> dict:
     # informe preexistente satisfaria "existe y no esta vacio" sin que el
     # revisor lo haya tocado. Por eso el destino no existia al empezar.
     if not report.exists():
-        return {"id": entry["id"], "outcome": "no_report", "detail": "exit 0 without writing a report"}
+        return reloj.stamp(
+            {"id": entry["id"], "outcome": "no_report", "detail": "exit 0 without writing a report"}
+        )
     if report.is_symlink() or not report.is_file():
-        return {"id": entry["id"], "outcome": "bad_report", "detail": "the report is not a regular file"}
+        return reloj.stamp(
+            {"id": entry["id"], "outcome": "bad_report", "detail": "the report is not a regular file"}
+        )
     if report.stat().st_size == 0:
-        return {"id": entry["id"], "outcome": "empty_report", "detail": "the report is empty"}
-    return {"id": entry["id"], "outcome": "ok", "exit_code": 0}
+        return reloj.stamp({"id": entry["id"], "outcome": "empty_report", "detail": "the report is empty"})
+    return reloj.stamp({"id": entry["id"], "outcome": "ok", "exit_code": 0})
+
+
+class _Stopwatch:
+    """Wall time of one reviewer run, as the runner saw it.
+
+    `started_at` and `finished_at` are UTC to the second, for a reader; `seconds`
+    comes from the monotonic clock, for arithmetic: a wall clock can jump during
+    a run that lasts an hour, a monotonic one cannot. Whole seconds, truncated
+    and never rounded up: the number is a floor of what the reviewer cost, and
+    a floor cannot say more than the clock did. Nobody calibrates a cycle on
+    milliseconds, and the schema counts in integers.
+    """
+
+    def __init__(self) -> None:
+        self._started = datetime.now(timezone.utc)
+        self._t0 = time.monotonic()
+        self.started_at = _iso(self._started)
+
+    def stamp(self, attempt: dict) -> dict:
+        elapsed = max(0, int(time.monotonic() - self._t0))
+        attempt["started_at"] = self.started_at
+        # El fin se deriva del inicio mas el reloj monotonico, no de una
+        # segunda lectura del reloj de pared: si el sistema corrige la hora
+        # hacia atras durante una corrida larga, la segunda lectura quedaba
+        # antes que la primera y el par describia un intervalo imposible
+        # (hallazgo de la tercera ronda del evento, incorporado). Los tres
+        # numeros salen del mismo reloj y cierran entre si.
+        attempt["finished_at"] = _iso(self._started + timedelta(seconds=elapsed))
+        attempt["seconds"] = elapsed
+        return attempt
+
+
+def _iso(moment: datetime) -> str:
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _inside(path: Path, repo: Path) -> bool:
@@ -458,10 +629,7 @@ def main_round(args) -> int:
     # diciendo tree_unchanged sobre un arbol que el propio runner acaba de
     # ensuciar. Todo lo que contiene o mide el arbol se pregunta desde la raiz.
     pedido = Path(args.repository or Path.cwd())
-    try:
-        repo = gitctx.repo_root(pedido)
-    except gitctx.GitError:
-        repo = pedido
+    repo = gitctx.root_or_self(pedido)
     try:
         return _round(args, repo)
     except (RoundError, ReviewerError) as exc:
@@ -514,7 +682,7 @@ def _round(args, repo: Path) -> int:
             return UNDECIDABLE
         base, head, merge_base = ctx.base_oid, ctx.head_oid, ctx.merge_base
         target_tip = ctx.base_oid
-        repository = gitctx.canonical_repository(repo) or str(repo)
+        repository = gitctx.repository_identity(repo)
     else:
         # Un plan o una decision de arquitectura no vive en el rango: el
         # disparador ahi es de quien conoce el impacto, y `round` orquesta.
@@ -524,7 +692,7 @@ def _round(args, repo: Path) -> int:
         if not args.material:
             raise RoundError(f"a {args.gate} gate needs --material")
         base = head = merge_base = target_tip = ""
-        repository = gitctx.canonical_repository(repo) or str(repo)
+        repository = gitctx.repository_identity(repo)
 
     # --- Los destinos, antes de correr a nadie -------------------------------
     # Se miraban despues del bucle de revisores: un --report que ya existia o
@@ -603,9 +771,7 @@ def _round(args, repo: Path) -> int:
         # Una entrada desactualizada se excluye de la cadena, y quedarse con
         # "no hay revisor" cuando hay uno registrado manda a buscar el problema
         # donde no esta.
-        viejas = [
-            stale_model_entry(e) for e in registry.get("reviewers", []) if stale_model_entry(e)
-        ]
+        viejas = [stale_entry(e) for e in registry.get("reviewers", []) if stale_entry(e)]
         for aviso in viejas:
             estado(f"round: {aviso}")
         if not viejas:
@@ -652,15 +818,36 @@ def _round(args, repo: Path) -> int:
                     ),
                 })
                 continue
+            # Como se dio el consentimiento que autoriza este envio (#84): a la
+            # vista de quien corre la ronda, que muchas veces es un agente que
+            # se lo cuenta al dueño, y en el intento, bajo `observed`, para que
+            # el resultado y la declaracion lo lleven. Un revisor local no
+            # necesita ninguno, y su intento no trae la clave.
+            consentimiento = None
+            if entry.get("egress") != "local":
+                consentimiento = consent_record(entry, repository)
+                estado(
+                    f"round: consent for {entry['id']} to receive the material of {repository}: "
+                    f"{describe_consent(consentimiento)}"
+                )
             candidato = Path(tmp) / f"report-{numero}-{entry['id']}.md"
             # El revisor corre desde un directorio temporal y solo sabe donde
             # esta el codigo por este texto: la ruta local del checkout viaja
             # como entrega, junto con la ruta de su informe, fuera del hash.
             # El hash cubre el texto canonico, con la identidad del repositorio
             # y sin la rama: lo unico que otro puede recomputar.
-            paquete = deliver(canonical, checkout=str(repo), report=str(candidato))
+            # Y la nota de que la receta no carga los archivos de instrucciones
+            # del checkout, solo cuando el endurecimiento es el GANADO (la
+            # entrada ya paso por effective_hardening): para una entrada que
+            # copio el argv, o que nunca vino del catalogo, seria falsa (#91).
+            paquete = deliver(
+                canonical, checkout=str(repo), report=str(candidato),
+                instructions_disabled=(entry.get("hardening") == "verified"),
+            )
             intento = run_reviewer(entry, paquete, candidato, args.timeout)
             intento["independence"] = independence
+            if consentimiento is not None:
+                intento["consent"] = consentimiento
             attempts.append(intento)
             if intento["outcome"] == "ok":
                 usado = (entry, independence)
@@ -759,10 +946,33 @@ def _round(args, repo: Path) -> int:
             "the reviewer shares with the generator were not covered. The declaration has to say "
             "so: independence, fallback_reason and a reviewer_correlation residue item."
         )
+    # El modelo del generador es lo unico con que la ronda separa el mismo
+    # modelo de otro de la misma familia (`independence_of`). Sin el, registra
+    # la menor independencia, que no afirma de mas (#79), y lo dice: si el
+    # revisor corrio otro modelo de la familia, el registro se queda corto, y
+    # el flag es lo que lo arregla la proxima vez.
+    if entry["family"] == args.generator_family and not args.generator_model:
+        estado(
+            f"round: {entry['id']} is from the generator's family and --generator-model was not "
+            "given, so the round could not tell the generator's own model from another model of "
+            f"that family, and it recorded {independence}, the least independence it can claim. "
+            "If the reviewer ran another model of the family, pass --generator-model with the "
+            "generator's exact model name, spelled as the reviewer was registered."
+        )
     if entry.get("hardening") != "verified":
         estado(
             "round: the adapter's hardening is not verified. The material under review may have "
             "addressed the reviewer before the brief did: declare a reviewer_hardening_gap item."
+        )
+    elif attempts and attempts[-1].get("isolation") and not attempts[-1].get("certified"):
+        # La politica corrio, pero sobre una version del CLI, o una
+        # plataforma, que la prueba hostil no cubrio: `verified` no se
+        # extiende solo a lo que nadie probo (ronda diff 3 de #108).
+        estado(
+            f"round: the CLI version {attempts[-1].get('cli_version') or 'unknown'} on this "
+            f"platform is not one the hostile test of {attempts[-1]['isolation']} ran on "
+            f"({', '.join(sorted(v for _, v in codex_home.CERTIFIED))}). The declaration will "
+            "carry unverified hardening and its reviewer_hardening_gap item."
         )
     return OK
 
@@ -820,6 +1030,9 @@ def _result(
             "model": entry.get("model") if entry else None,
             "independence": independence,
             "hardening": entry.get("hardening", "unverified") if entry else None,
+            # La politica que la entrada declara; lo que el runner aplico va
+            # en el intento, bajo `observed`, y `new --round` compara las dos.
+            "isolation": entry.get("isolation") if entry else None,
             "note": (
                 "The identity of the reviewer comes from the registry entry. The runner cannot "
                 "prove which model answered."

@@ -97,7 +97,11 @@ def test_no_em_dashes_in_the_documents():
     `.residue/` queda afuera a propósito. Son declaraciones ya emitidas y la
     evidencia es de solo agregar (G8): corregirles el texto para satisfacer una
     regla de estilo sería reescribir un registro histórico, que es exactamente
-    lo que la herramienta existe para impedir.
+    lo que la herramienta existe para impedir. Por la misma razón queda afuera
+    `docs/notes/lectura-publica/corridas/`: son respuestas de otros modelos,
+    guardadas tal cual para puntuarlas (#110), y sus guiones son dato, no estilo
+    propio. La prosa de ese directorio que sí es nuestra (el README, los
+    scripts) sigue adentro.
     """
     # -z y corte por NUL: `git ls-files` separa por salto de línea y entrecomilla
     # los nombres raros, y `.split()` además corta en los espacios. Un archivo
@@ -107,7 +111,7 @@ def test_no_em_dashes_in_the_documents():
     tracked = tracked_markdown()
     offenders = {}
     for name in tracked:
-        if name.startswith(".residue/"):
+        if name.startswith((".residue/", "docs/notes/lectura-publica/corridas/")):
             continue
         text = (ROOT / name).read_text(encoding="utf-8")
         if EM_DASH in text:
@@ -373,3 +377,235 @@ def test_documented_counts_match_what_they_count():
                 f"{archivo}: la prosa dice {valor} donde {clave} cuenta {real[clave]}. "
                 "La cifra envejecio: actualizar la prosa (y el desglose si lo lleva)."
             )
+
+
+# El ejemplo real del README: un recorte de una declaracion de `.residue/`.
+# Un marcador HTML (invisible al renderizar) nombra el archivo de origen y el
+# bloque json que le sigue tiene que ser recorte de ese archivo: cada clave
+# presente existe en el origen con el mismo valor, y cada lista es subsecuencia
+# de la lista de origen (sus elementos, en su orden). Un recorte que
+# envejece sin vigilancia es la misma clase de error que el "21 casos" del plano
+# (PR #49), con el agravante de que aca lo que envejeceria es la primera
+# declaracion que ve quien llega.
+EJEMPLO = re.compile(r"^<!-- example-from: (\.residue/[0-9a-f-]+\.json) -->$", re.M)
+CERCA_JSON = re.compile(r"^```json\n(.*?)^```", re.M | re.S)
+
+
+def _donde_no_es_recorte(parte, entero, ruta="$"):
+    """La primera ruta en la que `parte` no es subconjunto de `entero`, o None."""
+    if isinstance(parte, dict):
+        if not isinstance(entero, dict):
+            return ruta
+        for clave, valor in parte.items():
+            if clave not in entero:
+                return f"{ruta}.{clave}"
+            falla = _donde_no_es_recorte(valor, entero[clave], f"{ruta}.{clave}")
+            if falla:
+                return falla
+        return None
+    if isinstance(parte, list):
+        if not isinstance(entero, list):
+            return ruta
+        # Subsecuencia, no conjunto: cada elemento del recorte consume un
+        # elemento distinto del origen, y mas adelante que el anterior. Dos
+        # copias del mismo hallazgo no son un recorte de un archivo que lo tiene
+        # una vez (lo cazo la ronda adversarial del PR #118, que reprodujo un
+        # duplicado pasando), y el orden invertido tampoco (lo cazo la ronda del
+        # cambio equivalente en el sitio, disensor-web #13: la version anterior
+        # trataba la lista como conjunto). El match es voraz, el primer libre
+        # que encaja: para una subsecuencia, elegir el mas temprano nunca
+        # cierra una opcion que otro orden abriria.
+        desde = 0
+        for i, elemento in enumerate(parte):
+            j = desde
+            while j < len(entero) and _donde_no_es_recorte(elemento, entero[j]) is not None:
+                j += 1
+            if j == len(entero):
+                return f"{ruta}[{i}]"
+            desde = j + 1
+        return None
+    return None if parte == entero else ruta
+
+
+def test_el_comparador_del_recorte_consume_un_elemento_del_origen_por_elemento():
+    """El comparador que vigila el ejemplo del README, probado solo.
+
+    Un recorte con el mismo hallazgo dos veces no es un recorte: lo cazo la
+    ronda adversarial del cambio que agrego el comparador, reproduciendolo con
+    dos copias de h1 contra un origen con un solo h1, y la primera version
+    devolvia None. Tampoco lo es el orden invertido: la segunda version lo
+    aceptaba, y lo cazo la ronda del cambio equivalente en el sitio. Las otras
+    aserciones fijan lo que ya hacia: subconjunto por clave, valor distinto es
+    falla, clave ausente del origen es falla.
+    """
+    entero = {"findings": [{"id": "h1", "severity": "major"}, {"id": "h2"}]}
+    assert _donde_no_es_recorte({"findings": [{"id": "h1"}]}, entero) is None
+    assert _donde_no_es_recorte({"findings": [{"id": "h2"}]}, entero) is None
+    assert _donde_no_es_recorte({"findings": [{"id": "h2"}, {"id": "h1"}]}, entero) == "$.findings[1]"
+    assert _donde_no_es_recorte({"findings": [{"id": "h1"}, {"id": "h1"}]}, entero) == "$.findings[1]"
+    assert _donde_no_es_recorte({"findings": [{"id": "h1", "severity": "minor"}]}, entero) == "$.findings[0]"
+    assert _donde_no_es_recorte({"findings": [{"id": "h3"}]}, entero) == "$.findings[0]"
+    assert _donde_no_es_recorte({"extra": 1}, entero) == "$.extra"
+    assert _donde_no_es_recorte({"findings": {"id": "h1"}}, entero) == "$.findings"
+
+
+def test_the_readme_example_is_a_verbatim_excerpt_of_the_declaration_it_names():
+    """El bloque de ejemplo de cada README sale de una declaracion real y lo prueba.
+
+    Lo que se vigila: que el marcador exista una vez, que nombre un archivo que
+    esta en el repositorio, que el bloque json lo siga sin nada en medio, que
+    cada valor del bloque este en el archivo con ese mismo valor y en su orden,
+    y que el
+    bloque muestre lo que la prosa promete: actores, hallazgos con su estado
+    terminal, al menos uno con `fix_verification`, y residuo. Lo que NO vigila:
+    que el recorte sea representativo, ni que la prosa alrededor describa bien
+    lo que el bloque muestra. Eso queda en quien edita.
+    """
+    import json
+
+    origenes = set()
+    for path in [p for p in DOCS if p.name.startswith("README")]:
+        texto = path.read_text(encoding="utf-8")
+        marcas = list(EJEMPLO.finditer(texto))
+        assert len(marcas) == 1, (
+            f"{path.name}: el marcador example-from aparece {len(marcas)} veces y tiene que "
+            "aparecer exactamente una."
+        )
+        origen = ROOT / marcas[0].group(1)
+        assert origen.exists(), f"{path.name}: el ejemplo dice venir de {origen} y no existe"
+        origenes.add(origen)
+        cerca = CERCA_JSON.search(texto, marcas[0].end())
+        assert cerca and texto[marcas[0].end():cerca.start()].strip() == "", (
+            f"{path.name}: el bloque json tiene que seguir al marcador example-from"
+        )
+        recorte = json.loads(cerca.group(1))
+        entero = json.loads(origen.read_text(encoding="utf-8"))
+        falla = _donde_no_es_recorte(recorte, entero)
+        assert falla is None, (
+            f"{path.name}: {falla} no esta en {origen.name} con ese valor. El ejemplo del "
+            "README dejo de ser un recorte textual de la declaracion que dice mostrar."
+        )
+        for clave in ("actors", "findings", "residue"):
+            assert clave in recorte, f"{path.name}: el ejemplo no muestra {clave}"
+        assert recorte["findings"], f"{path.name}: el ejemplo no muestra ningun hallazgo"
+        assert all("final_state" in h for h in recorte["findings"])
+        assert any("fix_verification" in h for h in recorte["findings"]), (
+            f"{path.name}: el ejemplo no muestra ningun hallazgo con fix_verification"
+        )
+        assert recorte["residue"].get("items"), f"{path.name}: el ejemplo no muestra residuo"
+    assert len(origenes) == 1, f"los dos README citan declaraciones distintas: {origenes}"
+
+
+# El costo medido que publica cada README: cuantas declaraciones llevan el
+# tiempo del revisor y el del ciclo, con minimo, mediana y maximo, y que
+# ninguna lleva token_cost. A diferencia de CLAIMS, la afirmacion lleva fecha y
+# se compara con las declaraciones HASTA esa fecha, no con el corpus de hoy: una
+# cifra atada a HEAD se rompe con cada evento nuevo, y arreglarla en el mismo PR
+# mueve HEAD y pide otra ronda. Lo que se vigila es que lo dicho sea cierto a la
+# fecha que dice; que la fecha envejezca queda a la vista en la prosa y no lo
+# detecta ninguna prueba (#114).
+#
+# La fecha de corte tiene que ser ANTERIOR al dia de la declaracion mas nueva
+# del corpus, y en particular al dia en que se declara el PR que escribe la
+# cifra: esa declaracion lleva reviewer_seconds y extra_time_sec, entra en el
+# corpus del dia, y una prosa fechada ese mismo dia queda falsa en el commit
+# siguiente al que la ronda reviso. Paso en el PR de #114: la ronda aprobo
+# "15 hasta el 13/10", la declaracion de esa ronda hizo 16, y lo vio el
+# generador al declarar, no el revisor, porque el archivo todavia no existia.
+COSTO = {
+    # La mediana puede llevar decimales (N par: el promedio de los dos del
+    # medio), con punto en ingles y coma en castellano.
+    "README.md": re.compile(
+        r"up to (\d{4}-\d{2}-\d{2}), (\d+) declarations carry the\s+reviewer's time: "
+        r"between (\d+) and (\d+) seconds, median (\d+(?:\.\d+)?),.*?(\d+) carry the cycle: "
+        r"between (\d+) and (\d+) seconds, median (\d+(?:\.\d+)?)\. None carries\s+`token_cost`",
+        re.S),
+    "README.es.md": re.compile(
+        r"hasta el (\d{4}-\d{2}-\d{2}), (\d+) declaraciones\s+llevan el tiempo del revisor: "
+        r"entre (\d+) y (\d+) segundos, mediana (\d+(?:,\d+)?),.*?(\d+) llevan el ciclo: "
+        r"entre (\d+) y (\d+) segundos, mediana (\d+(?:,\d+)?)\. Ninguna\s+lleva `token_cost`",
+        re.S),
+}
+
+
+def costo_observado(hasta: str) -> dict[str, int]:
+    """Lo contado en `.residue/` entre las declaraciones creadas hasta esa fecha.
+
+    `reviewer_seconds` es lo que el runner midio del intento que produjo el
+    informe declarado, en la extension; `extra_time_sec` es el ciclo a mano, en
+    `metrics`. La mediana es la convencional (`statistics.median`): con N par,
+    el promedio de los dos del medio, que puede no ser entero. La primera
+    version usaba `median_low` y la prosa decia "mediana" a secas: con 12 y 6
+    valores publicaba 193 y 540 donde la mediana es 196 y 662,5. Lo cazo la
+    ronda 3 del PR de #114.
+    """
+    import json
+    import statistics
+
+    revisor: list[int] = []
+    ciclo: list[int] = []
+    tokens = 0
+    mas_nueva = ""
+    for ruta in sorted((ROOT / ".residue").glob("*.json")):
+        d = json.loads(ruta.read_text(encoding="utf-8"))
+        mas_nueva = max(mas_nueva, d["event"]["created_at"][:10])
+        if d["event"]["created_at"][:10] > hasta:
+            continue
+        ext = (d.get("extensions") or {}).get("dev.disensor.round") or {}
+        if isinstance(ext.get("reviewer_seconds"), int):
+            revisor.append(ext["reviewer_seconds"])
+        m = d.get("metrics") or {}
+        if isinstance(m.get("extra_time_sec"), int):
+            ciclo.append(m["extra_time_sec"])
+        if m.get("token_cost") is not None:
+            tokens += 1
+    assert revisor and ciclo, "la prosa afirma cifras sobre un corpus que no las tiene"
+    assert hasta < mas_nueva, (
+        f"la fecha de corte {hasta} no es anterior a la declaracion mas nueva del corpus "
+        f"({mas_nueva}): la declaracion del PR que publica la cifra entra en ese dia y la "
+        "vuelve falsa. Fechar el corte al dia anterior y contar hasta ahi."
+    )
+    return {
+        "revisor_n": len(revisor), "revisor_min": min(revisor),
+        "revisor_max": max(revisor), "revisor_mediana": statistics.median(revisor),
+        "ciclo_n": len(ciclo), "ciclo_min": min(ciclo),
+        "ciclo_max": max(ciclo), "ciclo_mediana": statistics.median(ciclo),
+        "token_cost": tokens,
+    }
+
+
+def test_the_published_cost_matches_the_corpus_up_to_its_date():
+    """La cifra de costo de cada README es lo contado en `.residue/` a su fecha.
+
+    Misma doctrina que test_documented_counts_match_what_they_count: la frase
+    tiene que aparecer exactamente una vez (cero es una reescritura que quedo
+    sin vigilar, dos una duplicacion), los dos README tienen que nombrar la
+    misma fecha, y cada numero se compara como entero con lo contado. No vigila
+    la prosa alrededor ("todas con el mismo revisor") ni que la fecha sea
+    reciente.
+    """
+    fechas = set()
+    for nombre, patron in COSTO.items():
+        texto = (ROOT / nombre).read_text(encoding="utf-8")
+        hits = patron.findall(texto)
+        assert len(hits) == 1, (
+            f"{nombre}: la afirmacion de costo aparece {len(hits)} veces y tiene que "
+            "aparecer exactamente una."
+        )
+        fecha, *valores = hits[0]
+        fechas.add(fecha)
+        real = costo_observado(fecha)
+        claves = ("revisor_n", "revisor_min", "revisor_max", "revisor_mediana",
+                  "ciclo_n", "ciclo_min", "ciclo_max", "ciclo_mediana")
+        for valor, clave in zip(valores, claves):
+            # Enteros salvo las medianas, que se comparan como numero: "662,5"
+            # en castellano y "662.5" en ingles son el mismo valor.
+            assert float(valor.replace(",", ".")) == float(real[clave]), (
+                f"{nombre}: la prosa dice {valor} donde {clave} cuenta {real[clave]} hasta "
+                f"{fecha}. La cifra no corresponde a su fecha."
+            )
+        assert real["token_cost"] == 0, (
+            f"{nombre}: la prosa dice que ninguna declaracion lleva token_cost y hasta "
+            f"{fecha} hay {real['token_cost']}."
+        )
+    assert len(fechas) == 1, f"los dos README fechan el costo distinto: {fechas}"

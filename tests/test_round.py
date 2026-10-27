@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from disensor import round as ronda
-from disensor.round import CHAIN_EXHAUSTED, OK, chain_for, independence_of, run_reviewer
+from disensor.round import CHAIN_EXHAUSTED, OK, chain_for, fill_argv, independence_of, run_reviewer
 
 
 def revisor_falso(tmp_path: Path, nombre: str, cuerpo: str) -> list[str]:
@@ -74,11 +74,17 @@ def entrada_catalogada(nombre: str) -> dict:
     # El binario tambien tiene que estar atado: se usa el interprete actual como
     # ejecutable de mentira, con su hash real, porque el endurecimiento heredado
     # exige que lo que va a correr sea lo que se aprobo.
+    extra = {}
+    if receta.get("isolation"):
+        # La politica de aislamiento es parte de la identidad de la receta
+        # (#108): una entrada registrada sin ella no gano el endurecimiento.
+        extra["isolation"] = receta["isolation"]
     return entrada(
         nombre, receta["family"], list(receta["command"]),
         source="catalog", stdin=receta.get("stdin"), egress=receta["egress"],
         model=receta["model"], executable=_sys.executable,
         executable_hash=executable_fingerprint(_sys.executable),
+        **extra,
     )
 
 
@@ -158,6 +164,23 @@ sys.exit(0)
     assert destino.read_bytes().decode("utf-8") == "consigna con acentos: revisión adversarial"
 
 
+def test_fill_argv_fills_each_placeholder_as_a_whole_argument(tmp_path: Path):
+    """La misma funcion llena el argv del runner y el de la prueba hostil.
+
+    Hasta #92 la prueba hostil armaba el suyo a mano y le mandaba al CLI el
+    literal `{model}`: lo que la prueba ejercita tiene que ser lo que el runner
+    corre, y eso se garantiza compartiendo la funcion, no copiandola.
+    """
+    informe = tmp_path / "informe.md"
+    argv = fill_argv(
+        ["tool", "--prompt", "{pack}", "-m", "{model}", "--out", "{report}", "-c", "k=v"],
+        "/abs/tool", package="el paquete", report=informe, model="m-1",
+    )
+    assert argv == [
+        "/abs/tool", "--prompt", "el paquete", "-m", "m-1", "--out", str(informe), "-c", "k=v",
+    ]
+
+
 # --- La cadena -----------------------------------------------------------------
 
 def test_the_chain_puts_independence_first_then_hardening():
@@ -183,6 +206,11 @@ def test_independence_is_what_the_reviewer_is():
     assert independence_of(otro, gen, modelo) == "same_family_distinct_model"
     mismo = entrada("x", "anthropic", ["x"], model=modelo)
     assert independence_of(mismo, gen, modelo) == "same_model_fresh_context"
+    # Sin el modelo del generador no hay con que afirmar que son distintos: se
+    # registra la menor independencia, nunca una que nadie puede mostrar.
+    assert independence_of(otro, gen, "") == "same_model_fresh_context"
+    assert independence_of(otro, gen, None) == "same_model_fresh_context"
+    assert independence_of(entrada("x", "openai", ["x"]), gen, "") == "cross_family"
 
 
 def test_an_empty_registry_is_an_exhausted_chain():
@@ -360,8 +388,9 @@ def test_a_full_round_leaves_the_tree_clean_and_anchors_the_result(
     assert r["observed"]["report_hash"].startswith("sha256:")
     assert (tmp_path / "informe.md").read_text(encoding="utf-8") == "informe legitimo"
 
-    # El resultado es v2 y dice con que version se armo el paquete.
-    assert r["result_version"] == "disensor/round-result/v2"
+    # El resultado lleva la forma vigente del paquete y dice con que version
+    # de disensor se armo.
+    assert r["result_version"] == "disensor/round-result/v4"
     assert r["disensor_version"] == __version__
     assert r["repository"] == gitctx.normalize_repository("https://github.com/mio/repo.git")
     # Y su pack_hash se recomputa desde el propio resultado: sin la ruta local
@@ -449,6 +478,144 @@ def test_a_local_reviewer_needs_no_consent(repo: Path, monkeypatch, tmp_path):
     )]}
     monkeypatch.setattr(ronda, "load_registry", lambda: registro)
     assert correr(repo, registro, monkeypatch, tmp_path) == OK
+
+
+def _registro_consentido(repo: Path, tmp_path: Path, monkeypatch, entry: dict, procedencia=None) -> dict:
+    """Un registro en disco con el consentimiento para este repositorio, como lo
+    dejaria `reviewer consent`, con o sin procedencia. En disco y no solo en
+    `ronda.load_registry`: el consentimiento se lee del registro de reviewers."""
+    from disensor import gitctx, reviewers
+
+    monkeypatch.setattr(reviewers, "REGISTRY_DIR", tmp_path / ".disensor")
+    monkeypatch.setattr(reviewers, "REGISTRY", tmp_path / ".disensor" / "reviewers.json")
+    raiz = gitctx.repo_root(repo)
+    clave = reviewers.consent_key(entry, gitctx.canonical_repository(raiz) or str(raiz))
+    data = {"reviewers": [entry], "consents": [clave]}
+    if procedencia is not None:
+        data["consent_provenance"] = {clave: procedencia}
+    reviewers.save_registry(data)
+    return data
+
+
+@pytest.mark.parametrize("terminal, texto", [
+    (True, "from an interactive terminal"),
+    (False, "without an interactive terminal"),
+])
+def test_the_round_shows_how_the_consent_it_uses_was_given(
+    terminal, texto, repo: Path, monkeypatch, tmp_path, capsys,
+):
+    """Una ronda destrabada por un consentimiento que nadie tipeo en una terminal
+    queda a la vista de quien la corre, y en el resultado, bajo `observed` (#84)."""
+    (repo / "b.py").write_text("y = 2\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "cambio")
+    entry = dict(
+        entrada("nube", "openai", revisor_falso(tmp_path, "nube", ESCRIBE_Y_SALE_BIEN)),
+        egress="cloud", provider="AlgunProveedor",
+    )
+    procedencia = {"given_at": "2026-10-15T12:00:00Z", "disensor_version": "0.15.0",
+                   "stdin_terminal": terminal, "stdout_terminal": True}
+    registro = _registro_consentido(repo, tmp_path, monkeypatch, entry, procedencia)
+    assert correr(repo, registro, monkeypatch, tmp_path) == OK
+    err = capsys.readouterr().err
+    assert f"consent for nube to receive the material of" in err
+    assert f"given 2026-10-15T12:00:00Z {texto} (disensor 0.15.0)" in err
+    [intento] = json.loads((tmp_path / "resultado.json").read_text(encoding="utf-8"))["observed"]["attempts"]
+    assert intento["consent"] == {"recorded": True, **procedencia}
+
+
+def test_a_consent_without_provenance_runs_and_says_so(repo: Path, monkeypatch, tmp_path, capsys):
+    """Un consentimiento anterior a 0.15 sigue valiendo: lo que cubre no cambio.
+    Lo que cambia es que la ronda dice que no sabe como se dio."""
+    (repo / "b.py").write_text("y = 2\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "cambio")
+    entry = dict(
+        entrada("nube", "openai", revisor_falso(tmp_path, "nube", ESCRIBE_Y_SALE_BIEN)),
+        egress="cloud",
+    )
+    registro = _registro_consentido(repo, tmp_path, monkeypatch, entry)
+    assert correr(repo, registro, monkeypatch, tmp_path) == OK
+    assert "provenance not recorded" in capsys.readouterr().err
+    [intento] = json.loads((tmp_path / "resultado.json").read_text(encoding="utf-8"))["observed"]["attempts"]
+    assert intento["consent"] == {"recorded": False}
+
+
+def test_a_local_reviewers_attempt_carries_no_consent(repo: Path, monkeypatch, tmp_path, capsys):
+    (repo / "b.py").write_text("y = 2\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "cambio")
+    registro = {"reviewers": [dict(
+        entrada("local", "openai", revisor_falso(tmp_path, "local", ESCRIBE_Y_SALE_BIEN)),
+        egress="local",
+    )]}
+    assert correr(repo, registro, monkeypatch, tmp_path) == OK
+    assert "consent for" not in capsys.readouterr().err
+    [intento] = json.loads((tmp_path / "resultado.json").read_text(encoding="utf-8"))["observed"]["attempts"]
+    assert "consent" not in intento
+
+
+def test_a_consent_given_from_a_subdirectory_serves_the_round_from_the_root(
+    repo: Path, monkeypatch, tmp_path, capsys,
+):
+    """En un repositorio sin remoto la identidad es la ruta: `reviewer consent`
+    tomaba la del directorio de trabajo y `round` la de la raiz, asi que el
+    consentimiento dado desde un subdirectorio no servia y la ronda salia con 4
+    (#79). Los dos comandos resuelven ahora la identidad con las mismas
+    funciones."""
+    from disensor import reviewers
+    from disensor.cli import build_parser
+
+    monkeypatch.setattr(reviewers, "REGISTRY_DIR", tmp_path / ".disensor")
+    monkeypatch.setattr(reviewers, "REGISTRY", tmp_path / ".disensor" / "reviewers.json")
+    (repo / "sub").mkdir()
+    (repo / "sub" / "c.py").write_text("z = 3" + chr(10), encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "cambio")
+
+    def cli(*argv: str) -> int:
+        args = build_parser().parse_args(list(argv))
+        return args.func(args)
+
+    comando = revisor_falso(tmp_path, "nube", ESCRIBE_Y_SALE_BIEN)
+    assert cli("reviewer", "add", "nube", "--family", "openai", "--model", "m", "--egress", "cloud",
+               "--stdin", "pack", "--yes", "--command", *comando) == 0
+    monkeypatch.chdir(repo / "sub")
+    assert cli("reviewer", "consent", "nube") == 0
+    capsys.readouterr()
+    registro = reviewers.load_registry()
+    assert correr(repo, registro, monkeypatch, tmp_path) == OK, capsys.readouterr().err
+
+
+@pytest.mark.parametrize("familia, modelo_generador, avisa", [
+    ("anthropic", None, True),
+    ("anthropic", "anthropic-modelo", False),
+    ("openai", None, False),
+])
+def test_a_same_family_reviewer_without_the_generator_model_is_warned(
+    familia, modelo_generador, avisa, repo: Path, monkeypatch, tmp_path, capsys,
+):
+    """Sin --generator-model la ronda no puede separar el mismo modelo de otro de
+    la familia: registra la menor independencia, que no afirma de mas, y avisa.
+    Antes comparaba contra un modelo vacio y un revisor de la familia salia
+    `same_family_distinct_model` aunque hubiera corrido el mismo modelo (#79,
+    ronda 1 de su evento)."""
+    (repo / "b.py").write_text("y = 2" + chr(10), encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "cambio")
+    registro = {"reviewers": [dict(
+        entrada("mismo", familia, revisor_falso(tmp_path, "mismo", ESCRIBE_Y_SALE_BIEN)),
+        egress="local", model="anthropic-modelo",
+    )]}
+    extra = {"generator-model": modelo_generador} if modelo_generador else {}
+    assert correr(repo, registro, monkeypatch, tmp_path, **extra) == OK
+    err = capsys.readouterr().err
+    assert ("--generator-model was not given" in err) == avisa
+    if avisa:
+        assert "it recorded same_model_fresh_context, the least independence" in err
+    declarado = json.loads((tmp_path / "resultado.json").read_text(encoding="utf-8"))["declared"]
+    esperado = "cross_family" if familia == "openai" else "same_model_fresh_context"
+    assert declarado["independence"] == esperado
 
 
 def test_an_assistant_entry_cannot_forge_catalogued_hardening():
@@ -673,18 +840,91 @@ def test_the_suggested_command_includes_the_model_when_the_recipe_needs_it(capsy
     args = build_parser().parse_args(["reviewer", "suggest"])
     args.func(args)
     salida = capsys.readouterr().out
-    assert "disensor reviewer add codex --model" in salida
-    assert "disensor reviewer add gemini" in salida, (
-        "una receta que no fija el modelo en el argv no lo pide"
-    )
+    # Todas las recetas del catalogo fijan hoy el modelo en el argv, claude y
+    # gemini desde #79: el comando sugerido lo pide en todas.
+    for receta in ("codex", "gemini", "claude", "ollama"):
+        assert f"disensor reviewer add {receta} --model" in salida
+
+
+def test_an_entry_registered_before_the_recipe_changed_is_not_used(
+    repo: Path, monkeypatch, tmp_path, capsys,
+):
+    """La receta de claude paso a --safe-mode; una entrada registrada antes corre sin el.
+
+    El registro copia el argv al registrar, `reviewer add` rechaza la repetida, y
+    actualizar el paquete no toca el archivo: sin esto, el endurecimiento queda
+    instalado y nunca corre. La entrada se excluye y el runner dice como
+    registrarla de nuevo. La entrada ya pasa el modelo por `{model}`, para que
+    lo que se pruebe sea el cambio de la receta y no el del modelo (#79).
+    """
+    (repo / "e.py").write_text("w = 5\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "cambio")
+    vieja = {
+        "id": "claude", "family": "anthropic", "model": "claude-opus-5-5", "source": "catalog",
+        "egress": "cloud", "executable": "x", "executable_hash": "sha256:0",
+        "command": ["claude", "-p", "{pack}", "--model", "{model}"],
+    }
+    assert correr(repo, {"reviewers": [vieja]}, monkeypatch, tmp_path) == 4
+    salida = capsys.readouterr().err
+    assert "has since changed" in salida
+    assert "reviewer remove claude && disensor reviewer add claude --model" in salida
+
+
+@pytest.mark.parametrize("vieja", [
+    {"id": "claude", "family": "anthropic", "model": "claude-code",
+     "command": ["claude", "-p", "{pack}", "--safe-mode"]},
+    {"id": "claude", "family": "anthropic", "model": "claude-code",
+     "command": ["claude", "-p", "{pack}"]},
+    {"id": "gemini", "family": "google", "model": "gemini",
+     "command": ["gemini", "--prompt", "{pack}"]},
+], ids=["claude-0.13", "claude-anterior", "gemini"])
+def test_a_claude_or_gemini_entry_that_does_not_pass_its_model_is_not_used(
+    vieja, repo: Path, monkeypatch, tmp_path, capsys,
+):
+    """Las recetas `claude` y `gemini` declaraban un modelo que no ponian en el
+    argv (#79): el CLI corria el suyo por defecto y la declaracion afirmaba
+    otro. Una entrada registrada asi queda fuera de la cadena, con el comando
+    para registrarla de nuevo, como las de codex antes del arreglo."""
+    (repo / "e.py").write_text("w = 5\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "cambio")
+    entrada_vieja = {**vieja, "source": "catalog", "egress": "cloud", "executable": "x",
+                     "executable_hash": "sha256:0"}
+    assert correr(repo, {"reviewers": [entrada_vieja]}, monkeypatch, tmp_path) == 4
+    salida = capsys.readouterr().err
+    assert "does not pass it" in salida
+    assert f"reviewer remove {vieja['id']} && disensor reviewer add {vieja['id']} --model" in salida
+
+
+def test_the_claude_recipe_with_the_generators_model_is_the_same_model():
+    """Lo declarado es lo que corre, asi que la comparacion con el generador dice
+    la verdad: el mismo nombre es `same_model_fresh_context`. La comparacion es
+    literal, y un alias no es el nombre: registrada como `opus` contra un
+    generador `claude-opus-5-5`, la ronda la toma por otro modelo, y por eso la
+    nota de la receta pide el nombre completo."""
+    claude = dict(entrada_catalogada("claude"), model="claude-opus-5-5")
+    assert ronda.stale_entry(claude) is None
+    assert independence_of(claude, "anthropic", "claude-opus-5-5") == "same_model_fresh_context"
+    assert independence_of(claude, "anthropic", "claude-fable-5-1") == "same_family_distinct_model"
+    assert independence_of(claude, "openai", "gpt-5.6-sol") == "cross_family"
+    alias = dict(claude, model="opus")
+    assert independence_of(alias, "anthropic", "claude-opus-5-5") == "same_family_distinct_model"
+    argv = fill_argv(claude["command"], "/usr/bin/claude", package="p", report=Path("r"),
+                     model=claude["model"])
+    assert argv[argv.index("--model") + 1] == "claude-opus-5-5"
+    assert "--safe-mode" in argv
 
 
 def test_a_custom_reviewer_named_like_a_recipe_stays_in_the_chain():
     """Un revisor propio puede llamarse igual que una receta y no le debe nada a su forma."""
-    from disensor.round import stale_model_entry
+    from disensor.round import stale_entry, stale_model_entry
 
     propio = {"id": "codex", "source": "assistant", "model": "m", "command": ["mio", "{pack}"]}
     assert stale_model_entry(propio) is None
+    assert stale_entry(propio) is None
+    # Y la que coincide con la receta de hoy tampoco esta vieja.
+    assert stale_entry(entrada_catalogada("claude")) is None
 
 
 def test_the_reviewer_is_told_where_the_checkout_is(repo: Path, monkeypatch, tmp_path, capsys):
@@ -1026,3 +1266,244 @@ def test_a_tree_changed_by_the_reviewer_names_the_report(repo: Path, monkeypatch
     assert "working tree changed" in err
     assert _informe_nombrado(err) == tmp_path / "informe.md"
     assert not (tmp_path / "resultado.json").exists()
+
+
+def test_the_note_about_instruction_files_travels_only_with_earned_hardening(repo: Path, monkeypatch, tmp_path):
+    """La entrega dice que la receta no carga los archivos de instrucciones del
+    checkout SOLO con el endurecimiento ganado (#91): para una entrada que copio
+    el argv sin venir del catalogo la nota seria falsa, y viaja a un revisor que
+    la va a tomar como un hecho."""
+    from disensor.pack import INSTRUCTIONS_NOT_LOADED
+    from disensor.reviewers import executable_fingerprint
+
+    ECO = """import sys
+from pathlib import Path
+Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())
+sys.exit(0)
+"""
+    (repo / "b.py").write_text("y = 2" + chr(10), encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "cambio")
+    argv = revisor_falso(tmp_path, "eco", ECO)
+    receta = {"family": "openai", "model": "eco", "command": argv, "stdin": "pack",
+              "hardening": "verified", "egress": "local", "provider": "test"}
+    monkeypatch.setattr(ronda, "CATALOG", {"eco": receta})
+    ganada = entrada("eco", "openai", argv, source="catalog", stdin="pack", egress="local",
+                     executable_hash=executable_fingerprint(sys.executable))
+
+    uno = tmp_path / "uno"
+    uno.mkdir()
+    assert correr(repo, {"reviewers": [ganada]}, monkeypatch, uno) == OK
+    assert INSTRUCTIONS_NOT_LOADED in (uno / "informe.md").read_text(encoding="utf-8")
+
+    # Mismo argv, mismo binario, pero armada por el asistente: no la gano.
+    dos = tmp_path / "dos"
+    dos.mkdir()
+    copiada = dict(ganada, source="assistant")
+    assert correr(repo, {"reviewers": [copiada]}, monkeypatch, dos) == OK
+    assert INSTRUCTIONS_NOT_LOADED not in (dos / "informe.md").read_text(encoding="utf-8")
+
+
+DUERME_Y_ESCRIBE = """import sys, time
+from pathlib import Path
+time.sleep(5)
+Path(sys.argv[1]).write_text("tarde", encoding="utf-8")
+"""
+
+
+def test_a_run_is_timed_whatever_its_outcome(tmp_path: Path):
+    """El runner mide el tiempo de pared del subproceso del revisor, y lo mide
+    igual cuando el revisor falla: ese costo se pago de todos modos (#98). Es
+    lo unico del costo de la ronda que el runner ve; el ciclo entero no."""
+    bien = entrada("bien", "openai", revisor_falso(tmp_path, "bien", ESCRIBE_Y_SALE_BIEN))
+    r = run_reviewer(bien, "p", tmp_path / "ok.md", 60)
+    assert r["outcome"] == "ok"
+    assert isinstance(r["seconds"], int) and r["seconds"] >= 0
+    assert len(r["started_at"]) == 20 and r["started_at"].endswith("Z")
+    assert r["started_at"] <= r["finished_at"]
+
+    mal = entrada("mal", "openai", revisor_falso(tmp_path, "mal", ESCRIBE_Y_FALLA))
+    f = run_reviewer(mal, "p", tmp_path / "mal.md", 60)
+    assert f["outcome"] == "failed"
+    assert isinstance(f["seconds"], int) and f["seconds"] >= 0
+
+
+def test_a_timeout_is_timed_too(tmp_path: Path):
+    lento = entrada("lento", "openai", revisor_falso(tmp_path, "lento", DUERME_Y_ESCRIBE))
+    r = run_reviewer(lento, "p", tmp_path / "lento.md", 1)
+    assert r["outcome"] == "timeout"
+    assert r["seconds"] >= 1
+
+
+def test_a_reviewer_that_never_ran_has_no_time(tmp_path: Path):
+    """Sin subproceso no hay medida: un cero inventado se leeria como un
+    revisor instantaneo."""
+    e = entrada("nada", "openai", ["programa-que-no-existe-8f3a", "{report}"])
+    e["executable"] = None
+    r = run_reviewer(e, "p", tmp_path / "i.md", 60)
+    assert r["outcome"] == "not_found"
+    assert "seconds" not in r and "started_at" not in r
+
+
+def test_the_result_carries_the_reviewers_time_and_the_declaration_takes_it(
+    repo: Path, monkeypatch, tmp_path: Path,
+):
+    """De punta a punta por el CLI: la ronda mide al revisor, el resultado lo
+    lleva en el intento, y `new --round` lo pone en la extension (#98)."""
+    from disensor.template import from_round
+
+    (repo / "b.py").write_text("y = 2\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "cambio")
+    git(repo, "remote", "add", "origin", "https://github.com/mio/repo.git")
+    registro = {"reviewers": [dict(
+        entrada("falso", "openai", revisor_falso(tmp_path, "falso", ESCRIBE_Y_SALE_BIEN)),
+        egress="local",
+    )]}
+    assert correr(repo, registro, monkeypatch, tmp_path) == OK
+
+    r = json.loads((tmp_path / "resultado.json").read_text(encoding="utf-8"))
+    intento = r["observed"]["attempts"][0]
+    assert intento["outcome"] == "ok"
+    assert isinstance(intento["seconds"], int) and intento["seconds"] >= 0
+    assert intento["started_at"] <= intento["finished_at"]
+
+    a = from_round(r, "diff", "B", "full", repo)
+    assert a["extensions"]["dev.disensor.round"]["reviewer_seconds"] == intento["seconds"]
+    assert "extra_time_sec" not in a["metrics"]
+
+
+def test_the_seconds_are_truncated_never_rounded_up(monkeypatch):
+    """Un piso no puede pasarse: 1,9 segundos son 1, no 2. Con redondeo al
+    entero mas cercano el numero podia decir mas que el reloj (hipotesis de la
+    primera ronda del evento, incorporada)."""
+    from disensor.round import _Stopwatch
+
+    reloj = [100.0]
+    monkeypatch.setattr(ronda.time, "monotonic", lambda: reloj[0])
+    s = _Stopwatch()
+    reloj[0] = 101.9
+    assert s.stamp({})["seconds"] == 1
+    reloj[0] = 100.4
+    assert s.stamp({})["seconds"] == 0
+
+
+def test_the_finish_is_derived_from_the_start_never_read_again(monkeypatch):
+    """Una correccion del reloj de pared durante la corrida no puede dejar el
+    fin antes que el inicio: el fin es el inicio mas el reloj monotonico, y los
+    tres numeros cierran entre si (hallazgo de la tercera ronda, incorporado)."""
+    from datetime import datetime, timezone
+
+    from disensor.round import _Stopwatch
+
+    reloj = [500.0]
+    monkeypatch.setattr(ronda.time, "monotonic", lambda: reloj[0])
+    s = _Stopwatch()
+    s._started = datetime(2026, 9, 28, 12, 0, 10, tzinfo=timezone.utc)
+    s.started_at = "2026-09-28T12:00:10Z"
+    # Aunque el reloj de pared retroceda, nadie lo vuelve a leer.
+    monkeypatch.setattr(ronda, "datetime", None)
+    reloj[0] = 500.0 + 3661.9
+    a = s.stamp({})
+    assert a["started_at"] == "2026-09-28T12:00:10Z"
+    assert a["finished_at"] == "2026-09-28T13:01:11Z"
+    assert a["seconds"] == 3661
+
+
+# --- La politica de aislamiento en la cadena (#108) ------------------------------
+
+def test_a_context_failure_moves_the_chain_to_the_next_reviewer(repo: Path, monkeypatch, tmp_path, capsys):
+    """Si el chequeo de contexto falla, el intento se corta y la cadena sigue:
+    no se corre degradado (decision del dueño). El resultado conserva el
+    motivo en el intento, y la declaracion lo ve en el fallback."""
+    import tempfile
+
+    from disensor import codex_home, reviewers
+
+    (repo / "b.py").write_text("y = 2\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "cambio")
+    monkeypatch.setattr(reviewers, "REGISTRY_DIR", tmp_path / ".disensor")
+    (tmp_path / "temporal").mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path / "temporal"))
+    monkeypatch.setattr(codex_home, "system_config_dir", lambda: tmp_path / "sistema")
+    monkeypatch.setattr(codex_home, "profile_dir", lambda: tmp_path / "perfil")
+    home = codex_home.home_dir("aislado")
+    home.mkdir(parents=True)
+    (home / "AGENTS.md").write_text("hostil", encoding="utf-8")
+    aislado = dict(
+        entrada("aislado", "openai", revisor_falso(tmp_path, "aislado", ESCRIBE_Y_SALE_BIEN)),
+        egress="local", isolation=codex_home.POLICY,
+    )
+    otro = dict(
+        entrada("otro", "google", revisor_falso(tmp_path, "otro", ESCRIBE_Y_SALE_BIEN)),
+        egress="local",
+    )
+    assert correr(repo, {"reviewers": [aislado, otro]}, monkeypatch, tmp_path) == OK
+    resultado = json.loads((tmp_path / "resultado.json").read_text(encoding="utf-8"))
+    intentos = resultado["observed"]["attempts"]
+    assert [i["outcome"] for i in intentos] == ["context_unverified", "ok"]
+    assert "AGENTS.md" in intentos[0]["detail"]
+    assert resultado["declared"]["reviewer_id"] == "otro"
+    assert resultado["declared"]["isolation"] is None
+    assert not (tmp_path / "informe.md").read_text(encoding="utf-8").startswith("hostil")
+
+
+def test_the_result_declares_the_policy_and_the_attempt_records_it(repo: Path, monkeypatch, tmp_path):
+    import tempfile
+
+    from disensor import codex_home, reviewers
+
+    (repo / "b.py").write_text("y = 2\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "cambio")
+    monkeypatch.setattr(reviewers, "REGISTRY_DIR", tmp_path / ".disensor")
+    (tmp_path / "temporal").mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path / "temporal"))
+    monkeypatch.setattr(codex_home, "system_config_dir", lambda: tmp_path / "sistema")
+    monkeypatch.setattr(codex_home, "profile_dir", lambda: tmp_path / "perfil")
+    # Con la forma de la receta de codex, `exec -m {model}`: el chequeo de
+    # credenciales corre lo que precede a `exec` con `login status`, y el
+    # informe es el argumento que sigue al modelo (el runner agrega
+    # `-c skills.config=...` al final, asi que no es el ultimo).
+    CONTESTA_STATUS = """import sys
+from pathlib import Path
+if sys.argv[1:3] == ["login", "status"]:
+    sys.exit(0)
+Path(sys.argv[4]).write_text("informe", encoding="utf-8")
+sys.exit(0)
+"""
+    script = tmp_path / "aislado.py"
+    script.write_text(CONTESTA_STATUS, encoding="utf-8")
+    aislado = dict(
+        entrada("aislado", "openai", [sys.executable, str(script), "exec", "-m", "{model}", "{report}"]),
+        egress="local", isolation=codex_home.POLICY,
+    )
+    assert correr(repo, {"reviewers": [aislado]}, monkeypatch, tmp_path) == OK
+    resultado = json.loads((tmp_path / "resultado.json").read_text(encoding="utf-8"))
+    assert resultado["declared"]["isolation"] == codex_home.POLICY
+    intento = resultado["observed"]["attempts"][0]
+    assert intento["outcome"] == "ok" and intento["isolation"] == codex_home.POLICY
+    # Un numero, no cero: el cwd privado cuelga del perfil real de quien corre
+    # la suite, y la caminata por ancestros encuentra sus skills (a proposito).
+    assert isinstance(intento["skills_disabled"], int) and intento["skills_disabled"] >= 0
+
+
+def test_an_entry_without_the_policy_of_its_recipe_has_not_earned_the_hardening():
+    """La politica es parte de la identidad de la receta, como el argv."""
+    from disensor import codex_home
+    from disensor.round import effective_hardening, stale_entry
+
+    base = entrada_catalogada("codex")
+    assert effective_hardening(base) == "verified"
+
+    sin_politica = {k: v for k, v in base.items() if k != "isolation"}
+    assert effective_hardening(sin_politica) == "unverified"
+    assert "isolation policy" in (stale_entry(sin_politica) or "")
+
+    otra = dict(base, isolation="codex_home/0")
+    assert effective_hardening(otra) == "unverified"
+
+    lanzador = dict(base, executable="C:/npm/codex.CMD")
+    assert effective_hardening(lanzador) == "unverified", "el hash de un lanzador no cubre lo que corre"
+    assert codex_home.LAUNCHER_SUFFIXES >= {".cmd", ".bat", ".ps1", ".js", ".sh"}

@@ -2,8 +2,9 @@
 
 This guide is the single source of truth for filling the artifact that
 `disensor new` creates under `.residue/`. It ships inside the package:
-`disensor guide` prints it for any coding agent, and `disensor init` installs
-it as a Claude Code skill.
+`disensor guide` prints it, after the event runbook, for any coding agent. What
+`disensor init` installs as a Claude Code skill is that runbook, not this
+guide; the skill sends here for every field.
 
 The validator (`disensor validate`) enforces much of what is described here,
 but not all of it: where a validator rule exists, this guide names it, and what
@@ -17,12 +18,24 @@ their errors.
 
 ## The round, and then the declaration
 
+This is the path without the runner: a person hands the brief and the material
+to the reviewer and brings the report back. An agent does not do that by hand,
+and the runbook says so. With `disensor round`, steps 1 and 3 are one command
+each: the runner packages the brief with the material, runs the reviewer and
+anchors the result, and `disensor new --gate <plan|diff|architecture> --level
+<A|B|C> --round <result>` creates the declaration prefilled with what that
+round observed (reviewer, anchors, hashes), not with whatever HEAD is when you
+run it. Steps 2, 4, 5 and 6 are the same on both paths.
+
 1. `disensor prompt --gate <plan|diff|architecture>` prints the adversarial brief. Hand it,
    together with the material under review, to a reviewer from ANOTHER model
    family.
    A free tier is enough. Same family as the generator is a degraded mode: it
    is declarable, with its independence recorded and its own residue item, but
-   it is not the same thing and the record has to say so.
+   it is not the same thing and the record has to say so. Note the clock
+   before handing it over: `metrics.extra_time_sec` is the stopwatch of the
+   cycle from here to the validated declaration, without the implementation;
+   count it from timestamps or leave it out.
 2. Verify every finding against the actual code before accepting it. The
    reviewer is decorrelated, not right, and an unverified finding is not a
    finding.
@@ -40,7 +53,12 @@ their errors.
 Sending the material to a reviewer outside this machine needs the consent of
 the owner of the repository, and an agent never gives it: it does not run
 `disensor reviewer consent`. When `disensor round` exits with 4 because that
-consent is missing, the agent stops and asks the owner to give it.
+consent is missing, the agent stops and asks the owner to give it. The
+registry records how each consent was given (when, with which disensor, and
+whether standard input and output were a terminal); the round shows it every
+time it uses it, and `new --round` carries it as `consent` under
+`extensions["dev.disensor.round"]`. It is what the process saw, not who
+typed it.
 
 Declare what happened, not what should have happened. An event without
 findings and with an express declaration of absence is valid data, not a
@@ -81,12 +99,27 @@ paths. By default everything demands `diff`.
   `fallback_reason` (why the round settled for less) and a residue item of
   class `reviewer_correlation` naming that reviewer: the errors a model shares
   with itself were not covered by the round, and that is residue. Level A does
-  not admit it at all.
+  not admit it at all. With `disensor round` it is computed, not chosen:
+  another family is `cross_family`; the generator's family with a different
+  model name, `same_family_distinct_model`; a reviewer registered with the
+  name passed as `--generator-model`, `same_model_fresh_context`. The
+  comparison is literal, so pass the exact model name, the one the reviewer
+  was registered with: without `--generator-model` a reviewer of your family
+  is recorded as your own model, the least independence the round can claim,
+  and the round warns.
 - `reviewers[].hardening`: `verified` if the reviewer ran through an adapter
-  whose neutralisation of project instructions was tested against a hostile
-  repository, `unverified` otherwise. `unverified` does not block, but it
-  requires a `reviewer_hardening_gap` item: the material under review can
-  address the reviewer before your brief does.
+  that neutralises, for concrete CLI versions and conditions, the enumerated
+  sources the CLI loads on its own before your brief: the instruction files
+  of the repository under review and, for the `codex` recipe, what the
+  machine adds (its global `AGENTS.md`, skills, plugins, apps, hooks,
+  memories, agent roles and the inherited environment), each with a hostile
+  test behind it, and only on the platforms and CLI versions that test ran
+  on: the round records the CLI version, and any other combination is
+  declared `unverified`; `unverified` otherwise. It does not cover managed
+  configuration nor a same-user write between the check and the run.
+  `unverified` does not block, but it requires a `reviewer_hardening_gap`
+  item: the material under review, or the machine, can address the reviewer
+  before your brief does.
 - `reviewers[].prompt_hash`: hash of the adversarial brief given to the
   reviewer. If you used the packaged brief, it is
   `disensor prompt --gate <plan|diff|architecture> --hash`, and anyone can recompute that
@@ -155,6 +188,19 @@ info), `title`, `description`, `location` (full profile only), and:
     a secret, rotate it; do not trust deletion. A rewritten history breaks
     the commit ids the whole system anchors to, and git keeps the original
     blob anyway.
+
+    A pattern worth knowing before you refute it: the reviewer reports the
+    repository's own instruction files (`AGENTS.md`, `CLAUDE.md`, a skill, a
+    runbook) or an earlier declaration in `.residue/` as text addressed to
+    it. Those files address whoever works in the repository, and the
+    catalogued recipe the runner uses is the one whose hardening flags keep
+    them from being loaded (#91). If the round ran with that recipe, this is
+    `refuted_verifiable`, with `verification.against: repository` and, as
+    evidence, the registry entry that ran (its argv and its `hardening`) plus
+    what the file actually asks and of whom. Say what that establishes: that
+    the recipe does not load those files, not that the model read nothing. A
+    reviewer that was still swayed is a finding about the reviewer, and it
+    stays declared.
   - `refuted_interpretive`: false positive by judgment; it MUST also appear
     as a residue item (R1) with `requires_human_attention: true` (R8).
   - `escalated_open`: no decision yet; it MUST also appear as a residue
@@ -162,7 +208,7 @@ info), `title`, `description`, `location` (full profile only), and:
 
 ## Residue
 
-The heart of the declaration: what the cycle could not close by itself.
+The heart of the declaration: what the round leaves for a person to look at.
 Either `items` or the express absence, never an empty field.
 
 - `items[]`: `id` (r1, r2...), `class`, `finding_ref` when it comes from a
@@ -194,6 +240,19 @@ right terminal state: a finding recorded as incorporated when it was really
 refuted keeps every count coherent. Getting the states right is on you; the
 validator catches mismatches, not misclassification.
 
+`extra_time_sec` and `token_cost` are the cost of the cycle (section 11 of
+the protocol), and both are optional. `extra_time_sec` is end to end: the
+reviewer runs, the verification of each finding, the rewriting and the
+refutation; it excludes the implementation. Only whoever lived the cycle can
+measure that, so write it if you timed it and leave it out if you did not.
+What the runner can time is the reviewer alone: `disensor new --round` carries
+that as `reviewer_seconds` under `extensions["dev.disensor.round"]`, the wall
+time of the attempt that produced the report. It is a floor of
+`extra_time_sec`, not a value for it: copying it there would declare that the
+cycle cost what the reviewer cost. `token_cost` is filled only from what the
+reviewer or the generator reported; no recipe in the catalog reports it today,
+so it stays manual. "Count, do not estimate" applies to both.
+
 ## Minimized profile
 
 R9 strips the free text it covers: no titles, descriptions or locations in
@@ -214,6 +273,8 @@ boolean, `null`, or containers of those) and every key must be identifier-shaped
 a name, not a message. The extension space is deliberately not interpreted
 by the rules, which is exactly why free text parked there leaves the
 environment as readily as anywhere else the profile does not reach.
+`new --round` follows that: in the minimized profile the `consent` of its
+extension keeps only its booleans, because the date and the version are text.
 
 ## Quick map of validator labels
 

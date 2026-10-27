@@ -15,6 +15,7 @@ import uuid
 
 from . import gitctx
 from pathlib import Path
+from .reviewers import CATALOG
 from .rules import CURRENT
 
 
@@ -136,6 +137,26 @@ def from_round(resultado: dict, gate: str, level: str, profile: str, cwd: Path) 
                 "worktree, the branch name and the temporary path of the report, so nobody "
                 "but that machine could recompute it. Run the round again with this disensor"
             )
+        if version == "disensor/round-result/v2":
+            # El preambulo del paquete cambio (#91): la regla contra
+            # instrucciones en el material distingue destinatario. El
+            # pack_hash de un resultado v2 es de una forma que este disensor
+            # ya no arma, asi que no se convierte: la ronda se corre de nuevo.
+            raise RoundMismatch(
+                "the result is a v2 round: the preamble of the package changed after 0.11.0 "
+                "(#91), so the pack_hash it records is not the one this disensor would build "
+                "for the same event. Run the round again with this disensor"
+            )
+        if version == "disensor/round-result/v3":
+            # El preambulo cambio otra vez (#88): dice como correr la suite sin
+            # dejar nada nuevo adentro del checkout. Mismo criterio que v2: el
+            # pack_hash de un resultado v3 es de una forma que este disensor ya
+            # no arma, asi que no se convierte y la ronda se corre de nuevo.
+            raise RoundMismatch(
+                "the result is a v3 round: the confinement of the package changed after 0.12.1 "
+                "(#88), so the pack_hash it records is not the one this disensor would build "
+                "for the same event. Run the round again with this disensor"
+            )
         raise RoundMismatch(
             f"the result declares {version!r} and this disensor reads {ROUND_RESULT_VERSION}"
         )
@@ -217,8 +238,14 @@ def from_round(resultado: dict, gate: str, level: str, profile: str, cwd: Path) 
     revisor["family"] = declarado["family"]
     revisor["model"] = declarado.get("model") or "FILL_IN_reviewer_model"
     revisor["independence"] = declarado["independence"]
-    if declarado.get("hardening"):
-        revisor["hardening"] = declarado["hardening"]
+    # UN solo endurecimiento efectivo, para el revisor y para su item de
+    # residuo: consultado dos veces, uno podia decir `verified` mientras el
+    # otro no abria el item, o al reves. Y `verified` se conserva solo con la
+    # evidencia de la politica vigente (#108): un resultado de un runner
+    # anterior lo declara sin haber aislado nada, y baja.
+    efectivo = _effective_hardening(resultado)
+    if efectivo:
+        revisor["hardening"] = efectivo
     hashes = resultado.get("hashes", {})
     if hashes.get("prompt_hash"):
         revisor["prompt_hash"] = hashes["prompt_hash"]
@@ -247,13 +274,14 @@ def from_round(resultado: dict, gate: str, level: str, profile: str, cwd: Path) 
             "requires_human_attention": True,
             "description": FILL_CORRELATION,
         })
-    if declarado.get("hardening") == "unverified":
+    if efectivo == "unverified":
+        degradado = declarado.get("hardening") == "verified"
         items.append({
             "id": f"r{len(items) + 1}",
             "class": "reviewer_hardening_gap",
             "reviewer_ref": "r1",
             "requires_human_attention": True,
-            "description": FILL_HARDENING,
+            "description": FILL_HARDENING_EVIDENCE if degradado else FILL_HARDENING,
         })
     if items:
         a["residue"] = {"items": items}
@@ -269,6 +297,9 @@ def from_round(resultado: dict, gate: str, level: str, profile: str, cwd: Path) 
     # resultado y no entra aca: es texto, el perfil minimizado exige valores
     # opacos, y es procedencia, no contrato (un checkout entre releases lleva
     # el literal de la ultima publicada); el campo `run` de v0.5 la llevara.
+    # Los segundos del revisor (#98) son la excepcion a "solo hashes": no los
+    # contrasta nadie, pero el runner los midio, y sin ellos el costo de la
+    # ronda no tenia ningun numero en ningun lado.
     ronda = {
         "result_version": ROUND_RESULT_ORDINAL,
         "pack_hash": hashes.get("pack_hash"),
@@ -276,6 +307,25 @@ def from_round(resultado: dict, gate: str, level: str, profile: str, cwd: Path) 
     }
     if hashes.get("material_hash"):
         ronda["material_hash"] = hashes["material_hash"]
+    # El tiempo de pared del revisor que escribio el informe, en segundos
+    # enteros: lo unico del costo de la ronda que el runner vio. No es
+    # `metrics.extra_time_sec`, que el esquema define de punta a punta
+    # (verificacion, reescritura, refutacion) y que solo la persona puede
+    # medir; es su piso, y va aca como numero para que el perfil minimizado lo
+    # admita. Un resultado anterior a #98 no lo trae, y entonces no va.
+    segundos = _reviewer_seconds(resultado)
+    if segundos is not None:
+        ronda["reviewer_seconds"] = segundos
+    # Como se dio el consentimiento que mando el material al revisor que
+    # escribio el informe (#84). Tampoco lo contrasta nadie: el registro de la
+    # maquina es un archivo que su usuario edita. Pero un consentimiento dado
+    # sin terminal, por un agente o un script, tiene que quedar a la vista de
+    # quien lee la declaracion y no solo de quien corrio la ronda. En el perfil
+    # minimizado van los booleanos y nada mas: la fecha y la version son texto,
+    # y la extension tiene que ser opaca.
+    consentimiento = _consent_of(resultado, profile)
+    if consentimiento is not None:
+        ronda["consent"] = consentimiento
     a["extensions"] = {"dev.disensor.round": ronda}
     return a
 
@@ -288,26 +338,109 @@ FILL_HARDENING = (
     "FILL_IN: the adapter's hardening is not verified, so the material under review could "
     "have addressed the reviewer before the brief did. Say what you did about it."
 )
-ROUND_RESULT_VERSION = "disensor/round-result/v2"
-ROUND_RESULT_ORDINAL = 2
+FILL_HARDENING_EVIDENCE = (
+    "FILL_IN: the round declared verified hardening, but its result carries no evidence that "
+    "the isolation policy the recipe requires now ran on a platform and CLI version the "
+    "hostile test covered: it ran with an earlier adapter, or with a CLI version nobody "
+    "tested against a hostile machine profile, so the machine's own instruction sources "
+    "(global AGENTS.md, user skills) may have reached the reviewer before the brief did. "
+    "Say what you did about it."
+)
+ROUND_RESULT_VERSION = "disensor/round-result/v4"
+ROUND_RESULT_ORDINAL = 4
+
+
+def _effective_hardening(resultado: dict) -> str | None:
+    """The hardening this round EARNED, from what the runner recorded.
+
+    `verified` needs three things: the round declared it, the recipe behind
+    the declared reviewer is a verified one, and, when that recipe runs under
+    an isolation policy, the successful attempt recorded that very policy on
+    a platform and CLI version the hostile test covered (`certified`). A
+    result from a runner that predates the policy declares `verified` without
+    the evidence, and it is not converted: it is degraded, with its item. So
+    is a run on a CLI version nobody tested (ronda diff 3 de #108).
+    """
+    declarado = resultado.get("declared", {})
+    valor = declarado.get("hardening")
+    if valor != "verified":
+        return valor
+    receta = CATALOG.get(declarado.get("reviewer_id") or "")
+    if not receta or receta.get("hardening") != "verified":
+        return "unverified"
+    politica = receta.get("isolation")
+    if not politica:
+        return "verified"
+    for intento in resultado.get("observed", {}).get("attempts", []):
+        if intento.get("outcome") == "ok" and intento.get("id") == declarado.get("reviewer_id"):
+            con_politica = intento.get("isolation") == politica
+            return "verified" if con_politica and intento.get("certified") is True else "unverified"
+    return "unverified"
+
+
+def _reviewer_seconds(resultado: dict) -> int | None:
+    """Seconds of the attempt that produced the report, if the runner timed it."""
+    revisor = resultado.get("declared", {}).get("reviewer_id")
+    for intento in resultado.get("observed", {}).get("attempts", []):
+        if intento.get("outcome") == "ok" and intento.get("id") == revisor:
+            segundos = intento.get("seconds")
+            if isinstance(segundos, int) and not isinstance(segundos, bool) and segundos >= 0:
+                return segundos
+            return None
+    return None
+
+
+def _consent_of(resultado: dict, profile: str) -> dict | None:
+    """The consent behind the attempt that produced the report, as the extension carries it.
+
+    None when that attempt carries none: a local reviewer needs no consent, and
+    a result from before 0.15 did not record it. Only the keys and types this
+    version writes are copied, so a hand-edited result cannot park free text in
+    the extension.
+    """
+    revisor = resultado.get("declared", {}).get("reviewer_id")
+    for intento in resultado.get("observed", {}).get("attempts", []):
+        if intento.get("outcome") != "ok" or intento.get("id") != revisor:
+            continue
+        registro = intento.get("consent")
+        if not isinstance(registro, dict) or not isinstance(registro.get("recorded"), bool):
+            return None
+        if not registro["recorded"]:
+            return {"recorded": False}
+        booleanos = ("stdin_terminal", "stdout_terminal")
+        textos = () if profile == "minimized" else ("given_at", "disensor_version")
+        if not all(isinstance(registro.get(k), bool) for k in booleanos) or not all(
+            isinstance(registro.get(k), str) for k in textos
+        ):
+            return {"recorded": False}
+        return {"recorded": True, **{k: registro[k] for k in textos + booleanos}}
+    return None
 
 
 def _fallback_from(resultado: dict) -> dict:
-    """Why the round settled for less, taken from the attempts when possible."""
+    """Why the round settled for less, taken from the attempts when possible.
+
+    Every failed attempt, in order, with its outcome and the start of its
+    detail: the previous version kept the first failure only, so a context
+    failure in second place vanished, and it mapped anything it did not know
+    to `quota_exhausted`, which the runner never observes. The code is
+    `reviewer_unavailable` for all of them: that is what the runner saw, a
+    reviewer that did not answer; why it did not is in the detail.
+    """
     intentos = resultado.get("observed", {}).get("attempts", [])
     fallidos = [i for i in intentos if i.get("outcome") != "ok"]
     if not fallidos:
         return {"code": "no_other_family_available"}
-    motivo = fallidos[0].get("outcome")
-    codigo = {
-        "not_found": "reviewer_unavailable",
-        "not_runnable": "reviewer_unavailable",
-        "executable_changed": "reviewer_unavailable",
-        "timeout": "reviewer_unavailable",
-    }.get(motivo, "quota_exhausted")
+    partes = []
+    for intento in fallidos:
+        detalle = " ".join(str(intento.get("detail") or "").split())
+        parte = f"{intento.get('id')}: {intento.get('outcome')}"
+        if detalle:
+            parte += f" ({detalle[:160]})"
+        partes.append(parte)
     return {
-        "code": codigo,
-        "detail": f"the better reviewers were tried first and failed: {motivo}",
+        "code": "reviewer_unavailable",
+        "detail": "the better reviewers were tried first and failed: " + "; ".join(partes),
     }
 
 
