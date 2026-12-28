@@ -14,6 +14,7 @@
 import schemaV02 from "../../spec/residue.schema.v0.2.json";
 import schemaV03 from "../../spec/residue.schema.v0.3.json";
 import schemaV04 from "../../spec/residue.schema.v0.4.json";
+import schemaV05 from "../../spec/residue.schema.v0.5.json";
 import { compilarSchema, validarArtefacto, versionOf } from "./validar.js";
 
 export interface Env {
@@ -31,13 +32,14 @@ export const VALIDADORES = new Map<string, ReturnType<typeof compilarSchema>>(Ob
   "residue/v0.2": compilarSchema(schemaV02 as object),
   "residue/v0.3": compilarSchema(schemaV03 as object),
   "residue/v0.4": compilarSchema(schemaV04 as object),
+  "residue/v0.5": compilarSchema(schemaV05 as object),
 }));
 
 // Espejo de CURRENT_SCHEMA en src/disensor/gate.py (G9). El esquema compartido
 // sigue leyendo versiones superadas para que la historia no se reescriba, pero
 // cada POST es una emision presente: el recibo atesta que el artefacto existe
 // ahora, asi que lo que entra declara la version vigente.
-const ESQUEMA_VIGENTE = "residue/v0.4";
+const ESQUEMA_VIGENTE = "residue/v0.5";
 
 const enc = new TextEncoder();
 
@@ -95,6 +97,15 @@ function respuestaDelRecibo(existente: Recibo, hash: string): Response {
   }, 409);
 }
 
+// Espejo de is_canonical_uuid en src/disensor/gate.py (G8): `uuid.UUID` acepta
+// cualquier version y variante, y su forma canonica es esta. El schema declara
+// `format: uuid` y ningun validador lo chequea, ni el de Python ni este.
+const UUID_CANONICO = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+export function esUuidCanonico(id: unknown): id is string {
+  return typeof id === "string" && UUID_CANONICO.test(id);
+}
+
 async function ingestar(env: Env, req: Request): Promise<Response> {
   const orgId = await organizacionDelToken(env, req);
   if (!orgId) return json({ error: "token invalido o revocado" }, 401);
@@ -103,9 +114,19 @@ async function ingestar(env: Env, req: Request): Promise<Response> {
   if (crudo.length === 0) return json({ error: "cuerpo vacio" }, 400);
   if (crudo.length > 1_000_000) return json({ error: "artefacto demasiado grande" }, 413);
 
+  // El hash del recibo cubre los bytes; lo que se parsea y se guarda es este
+  // texto. Sin `fatal` un byte invalido pasa a U+FFFD, y sin `ignoreBOM` se
+  // descarta un BOM: en los dos casos lo guardado deja de reproducir el hash.
+  let texto: string;
+  try {
+    texto = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(crudo);
+  } catch {
+    return json({ error: "el cuerpo no es UTF-8 valido" }, 400);
+  }
+
   let artefacto: any;
   try {
-    artefacto = JSON.parse(new TextDecoder().decode(crudo));
+    artefacto = JSON.parse(texto);
   } catch {
     return json({ error: "JSON invalido" }, 400);
   }
@@ -118,8 +139,20 @@ async function ingestar(env: Env, req: Request): Promise<Response> {
   const errores = validarArtefacto(artefacto, validar);
   if (errores.length > 0) return json({ error: "artefacto invalido", errores }, 422);
 
+  const idEvento: unknown = artefacto.event.event_id;
+  // Antes de buscar el recibo: el id es la mitad de la clave primaria, y con
+  // dos grafias del mismo UUID la busqueda no encuentra el recibo de la otra.
+  if (!esUuidCanonico(idEvento)) {
+    return json({
+      error: "artefacto invalido",
+      errores: [
+        `[G8] event_id ${JSON.stringify(idEvento)} is not a canonical UUID. Identity has to have `
+          + "one spelling: otherwise the same event written differently looks like two.",
+      ],
+    }, 422);
+  }
+
   const hash = await sha256Hex(crudo);
-  const idEvento: string = artefacto.event.event_id;
 
   // Idempotencia: el mismo evento con el mismo contenido devuelve el recibo
   // original; el mismo evento con otro contenido es un conflicto, nunca un
@@ -149,7 +182,7 @@ async function ingestar(env: Env, req: Request): Promise<Response> {
         `INSERT INTO artefactos (org_id, id_evento, hash, esquema, perfil, nivel, compuerta, recibido_en, cuerpo)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(orgId, idEvento, hash, artefacto.schema, artefacto.profile,
-             ev.criticality_level, ev.gate, recibidoEn, new TextDecoder().decode(crudo)),
+             ev.criticality_level, ev.gate, recibidoEn, texto),
       env.DB.prepare(
         `INSERT INTO recibos (org_id, id_evento, hash, recibido_en, firma) VALUES (?, ?, ?, ?, ?)`,
       ).bind(orgId, idEvento, hash, recibidoEn, firma),

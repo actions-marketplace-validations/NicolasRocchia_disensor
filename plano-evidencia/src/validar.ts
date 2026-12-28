@@ -1,13 +1,14 @@
 /**
- * TypeScript port of the residue artifact validator (schema v0.2 to v0.4).
+ * TypeScript port of the residue artifact validator (schema v0.2 to v0.5).
  *
  * Mirror of src/disensor/rules.py (the Python reference implementation).
  * Parity is not ensured by reading the code: it is ensured by running the
  * conformance vectors of spec/vectors. Same verdict and same rule labels
  * per vector, or the port is broken.
  *
- * Parity note with the reference: "format" (uuid, date-time) is not
- * validated, same as Python jsonschema without a format checker.
+ * Parity note with the reference: the schema layer does not validate
+ * "format" (uuid, date-time), same as Python jsonschema without a format
+ * checker. From residue/v0.5 the date-time fields are checked by R16.
  */
 import Ajv2020 from "ajv/dist/2020.js";
 import type { ValidateFunction } from "ajv";
@@ -47,6 +48,44 @@ export function erroresSchema(a: Artifact, validar: ValidateFunction): string[] 
   return (validar.errors ?? []).map(
     (e) => `[schema] ${e.instancePath || "(root)"}: ${e.message ?? ""}`,
   );
+}
+
+const OTHER_GAP_MIN_CHARS = 10;
+// El mismo conjunto que rules.py: el \s de JS y str.isspace no coinciden.
+const WHITESPACE = new Set([
+  ..." \t\n\v\f\r\u00a0\u1680\u2028\u2029\u202f\u205f\u3000",
+  ...Array.from({ length: 11 }, (_, k) => String.fromCodePoint(0x2000 + k)),
+]);
+
+export function visibleChars(text: string): number {
+  let n = 0;
+  for (const ch of text) if (!WHITESPACE.has(ch)) n++;
+  return n;
+}
+
+const DATE_TIME_FORM =
+  /^([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]+))?(?:[Zz]|([+-])([0-9]{2}):([0-9]{2}))$/;
+
+// The arithmetic of rules.py and no Date: `new Date` rolls 30 February into
+// March instead of refusing it, and the datetime of Python does not hold year
+// 0000. A leap second and year 0000 are refused on both sides.
+export function dateTimeProblem(value: string): string | null {
+  const m = DATE_TIME_FORM.exec(value);
+  if (m === null) {
+    return "is not an RFC 3339 date-time with its zone, as in 2026-07-15T18:40:00-03:00";
+  }
+  const [year, month, day, hour, minute, second] = m.slice(1, 7).map(Number);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (year === 0) return "names year 0000, which the readers of this field cannot hold";
+  if (month < 1 || month > 12 || day < 1 || day > days[month - 1]) {
+    return "names a date that does not exist";
+  }
+  if (hour > 23 || minute > 59 || second > 59) return "names a time that does not exist";
+  if (m[8] !== undefined && (Number(m[9]) > 23 || Number(m[10]) > 59)) {
+    return "names a zone offset that does not exist";
+  }
+  return null;
 }
 
 export function erroresReglas(a: Artifact): string[] {
@@ -318,6 +357,148 @@ export function erroresReglas(a: Artifact): string[] {
     }
   }
 
+  if (appliesFrom(a.schema, "residue/v0.5")) {
+    const full = profile === "full";
+    const rows: any[] = a.plan_followups ?? [];
+    const blank = (s: unknown) => typeof s !== "string" || s.trim() === "";
+
+    for (const h of findings) {
+      const kind = h.fix_verification?.type;
+      if (kind === "closed_in_plan") {
+        if (gate !== "plan") {
+          error("R14", `finding ${h.id}: closed_in_plan only exists in a plan gate declaration`);
+        } else if (h.final_state !== "incorporated") {
+          error("R14", `finding ${h.id}: closed_in_plan on a finding that was not incorporated`);
+        } else if (blank(h.fix_verification.reference)) {
+          error("R14", `finding ${h.id}: closed_in_plan without a reference saying where it closed`);
+        }
+      }
+      if (gate === "plan" && h.final_state === "incorporated") {
+        if (kind === "diff_gate" || kind === "specific_test") {
+          error("R14", `finding ${h.id}: a plan cannot claim a verified fix (${kind}). The fix does `
+                       + "not exist yet: the diff round of the same pull request answers it, or it "
+                       + "closes in the plan itself with closed_in_plan");
+        } else if (kind !== "closed_in_plan" && full && blank(h.description)) {
+          error("R14", `finding ${h.id}: an incorporated finding of a plan is a commitment, and `
+                       + "without a description there is nothing for the diff round to answer");
+        }
+      }
+    }
+
+    if (gate !== "diff") {
+      if (rows.length > 0) error("R14", "plan_followups only exists in a diff gate declaration");
+      for (const h of findings) {
+        if ("plan_origin" in h) error("R14", `finding ${h.id}: plan_origin only exists in a diff gate declaration`);
+      }
+      for (const i of items) {
+        if ("plan_origin" in i) error("R14", `item ${i.id}: plan_origin only exists in a diff gate declaration`);
+      }
+    } else {
+      const key = (p: any) => `${p.plan_event}|${p.finding}`;
+      const show = (k: string) => {
+        const [ev, f] = k.split("|");
+        return `${ev.slice(0, 8)}/${f}`;
+      };
+      const byPair = new Map<string, any>();
+      for (const r of rows) {
+        if (byPair.has(key(r))) {
+          error("R14", `commitment ${show(key(r))} has more than one row in plan_followups`);
+        } else {
+          byPair.set(key(r), r);
+        }
+      }
+      const claim = (list: any[]) => {
+        const out = new Map<string, string[]>();
+        for (const x of list) {
+          for (const p of x.plan_origin ?? []) {
+            if (!out.has(key(p))) out.set(key(p), []);
+            out.get(key(p))!.push(x.id);
+          }
+        }
+        return out;
+      };
+      const byFindings = claim(findings);
+      const byItems = claim(items);
+      const sorted = (keys: Iterable<string>) => [...keys].sort();
+
+      for (const k of sorted(byItems.keys())) {
+        const ids = byItems.get(k)!;
+        if (ids.length > 1) {
+          error("R14", `commitment ${show(k)} is left unanswered by more than one item `
+                       + `(${ids.join(", ")}): one item says why`);
+        }
+      }
+      for (const k of sorted(byPair.keys())) {
+        const outcome = byPair.get(k).outcome;
+        if (outcome === "finding" && !byFindings.has(k)) {
+          error("R14", `commitment ${show(k)}: outcome finding, and no finding carries it in plan_origin`);
+        }
+        if (outcome === "unanswered" && !byItems.has(k)) {
+          error("R14", `commitment ${show(k)}: outcome unanswered, and no commitment_unanswered `
+                       + "item carries it in plan_origin");
+        }
+        if (outcome !== "finding" && byFindings.has(k)) {
+          error("R14", `commitment ${show(k)}: findings ${byFindings.get(k)!.join(", ")} `
+                       + `answer it and its row says ${outcome}`);
+        }
+        if (outcome !== "unanswered" && byItems.has(k)) {
+          error("R14", `commitment ${show(k)}: item ${byItems.get(k)!.join(", ")} leaves it `
+                       + `unanswered and its row says ${outcome}`);
+        }
+      }
+      const claimed = new Set([...byFindings.keys(), ...byItems.keys()]);
+      for (const k of sorted(claimed)) {
+        if (!byPair.has(k)) {
+          error("R14", `commitment ${show(k)} is claimed in plan_origin and has no row in plan_followups`);
+        }
+      }
+      for (const i of items) {
+        if (i.gap_reason !== "commitment_unanswered") continue;
+        const causes = new Set<string>();
+        for (const p of i.plan_origin ?? []) {
+          const r = byPair.get(key(p));
+          if (r) causes.add(r.cause);
+        }
+        if (causes.size > 1) {
+          const named = [...causes].filter((c) => c).sort();
+          error("R14", `item ${i.id} groups commitments with different causes `
+                       + `(${named.join(", ")}): one item per cause`);
+        }
+        if (full && blank(i.description)) {
+          error("R14", `item ${i.id}: an unanswered commitment without a description of why`);
+        }
+      }
+    }
+
+    const minimized = profile === "minimized";
+    for (const i of items) {
+      const other = i.class === "execution_gap" && i.gap_reason === "other";
+      if ("description_hash" in i && !(minimized && other)) {
+        error("R15", `item ${i.id}: description_hash stands only for the description of an `
+                     + "'other' execution gap in the minimized profile");
+      }
+      if (!other) continue;
+      if (minimized) {
+        if (!("description_hash" in i)) {
+          error("R15", `item ${i.id}: an 'other' execution gap in the minimized profile carries `
+                       + "description_hash, the sha256 of its description kept aside");
+        }
+      } else if (visibleChars(typeof i.description === "string" ? i.description : "") < OTHER_GAP_MIN_CHARS) {
+        error("R15", `item ${i.id}: an 'other' execution gap needs a description of at least `
+                     + `${OTHER_GAP_MIN_CHARS} characters besides whitespace: 'other' does not say which gap`);
+      }
+    }
+
+    const dated: [string, string][] = [["event.created_at", a.event.created_at]];
+    for (const i of items) {
+      if ("lead_acceptance" in i) dated.push([`item ${i.id}: lead_acceptance.date`, i.lead_acceptance.date]);
+    }
+    for (const [where, value] of dated) {
+      const problem = dateTimeProblem(value);
+      if (problem !== null) error("R16", `${where} ${problem}: got ${JSON.stringify(value)}`);
+    }
+  }
+
   return e;
 }
 
@@ -329,6 +510,7 @@ export const SCHEMA_FILES: Record<string, string> = {
   "residue/v0.2": "residue.schema.v0.2.json",
   "residue/v0.3": "residue.schema.v0.3.json",
   "residue/v0.4": "residue.schema.v0.4.json",
+  "residue/v0.5": "residue.schema.v0.5.json",
 };
 
 /**

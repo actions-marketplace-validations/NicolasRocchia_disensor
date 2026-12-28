@@ -2,7 +2,7 @@
 
 Two layers, in the spirit of section 12.2 of the protocol:
   1. JSON Schema: shape and conditional fields.
-  2. Structural rules R0 to R13: coherence a schema cannot express.
+  2. Structural rules R0 to R16: coherence a schema cannot express.
 
 Honest limit, declared in the protocol: the machine detects the empty field
 and the generic marker, not the false declaration. Human sampling remains
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timedelta, timezone
 from importlib import resources
 
 from jsonschema import Draft202012Validator
@@ -37,7 +38,7 @@ MINIMIZED_FORBIDDEN_TEXT_FIELDS = {"title", "description", "location"}
 TEMPLATE_MARKER = "FILL_IN"
 
 
-CURRENT = "residue/v0.4"
+CURRENT = "residue/v0.5"
 
 # Un recurso por version, inmutable. Un solo archivo con todas las versiones en
 # un enum alcanzaba para dos y deja de alcanzar para tres: una declaracion vieja
@@ -48,6 +49,7 @@ SCHEMA_FILES = {
     "residue/v0.2": "residue.schema.v0.2.json",
     "residue/v0.3": "residue.schema.v0.3.json",
     "residue/v0.4": "residue.schema.v0.4.json",
+    "residue/v0.5": "residue.schema.v0.5.json",
 }
 
 
@@ -203,6 +205,200 @@ def _independence_errors(a: dict, gen_family: str, error) -> None:
                 "item naming it. The reviewed material could have addressed the reviewer before "
                 "the brief did",
             )
+
+
+def _plan_followup_errors(a: dict, error) -> None:
+    gate = a["event"]["gate"]
+    full = a["profile"] == "full"
+    findings = a.get("findings", [])
+    items = a["residue"].get("items", [])
+    rows = a.get("plan_followups", [])
+
+    for h in findings:
+        kind = (h.get("fix_verification") or {}).get("type")
+        if kind == "closed_in_plan":
+            if gate != "plan":
+                error("R14", f"finding {h['id']}: closed_in_plan only exists in a plan gate declaration")
+            elif h["final_state"] != "incorporated":
+                error("R14", f"finding {h['id']}: closed_in_plan on a finding that was not incorporated")
+            elif not h["fix_verification"].get("reference", "").strip():
+                error("R14", f"finding {h['id']}: closed_in_plan without a reference saying where it closed")
+        if gate == "plan" and h["final_state"] == "incorporated":
+            if kind in ("diff_gate", "specific_test"):
+                error("R14", f"finding {h['id']}: a plan cannot claim a verified fix ({kind}). The fix does "
+                             "not exist yet: the diff round of the same pull request answers it, or it "
+                             "closes in the plan itself with closed_in_plan")
+            elif kind != "closed_in_plan" and full and not h.get("description", "").strip():
+                error("R14", f"finding {h['id']}: an incorporated finding of a plan is a commitment, and "
+                             "without a description there is nothing for the diff round to answer")
+
+    if gate != "diff":
+        if rows:
+            error("R14", "plan_followups only exists in a diff gate declaration")
+        for h in findings:
+            if "plan_origin" in h:
+                error("R14", f"finding {h['id']}: plan_origin only exists in a diff gate declaration")
+        for i in items:
+            if "plan_origin" in i:
+                error("R14", f"item {i['id']}: plan_origin only exists in a diff gate declaration")
+        return
+
+    def key(p: dict) -> tuple[str, str]:
+        return p["plan_event"], p["finding"]
+
+    def show(pair: tuple[str, str]) -> str:
+        return f"{pair[0][:8]}/{pair[1]}"
+
+    by_pair: dict[tuple[str, str], dict] = {}
+    for r in rows:
+        if key(r) in by_pair:
+            error("R14", f"commitment {show(key(r))} has more than one row in plan_followups")
+        else:
+            by_pair[key(r)] = r
+
+    claimed_by_findings: dict[tuple[str, str], list[str]] = {}
+    for h in findings:
+        for p in h.get("plan_origin", []):
+            claimed_by_findings.setdefault(key(p), []).append(h["id"])
+    claimed_by_items: dict[tuple[str, str], list[str]] = {}
+    for i in items:
+        for p in i.get("plan_origin", []):
+            claimed_by_items.setdefault(key(p), []).append(i["id"])
+
+    for pair, ids in sorted(claimed_by_items.items()):
+        if len(ids) > 1:
+            error("R14", f"commitment {show(pair)} is left unanswered by more than one item "
+                         f"({', '.join(ids)}): one item says why")
+
+    for pair, r in sorted(by_pair.items()):
+        outcome = r["outcome"]
+        if outcome == "finding" and pair not in claimed_by_findings:
+            error("R14", f"commitment {show(pair)}: outcome finding, and no finding carries it in plan_origin")
+        if outcome == "unanswered" and pair not in claimed_by_items:
+            error("R14", f"commitment {show(pair)}: outcome unanswered, and no commitment_unanswered "
+                         "item carries it in plan_origin")
+        if outcome != "finding" and pair in claimed_by_findings:
+            error("R14", f"commitment {show(pair)}: findings {', '.join(claimed_by_findings[pair])} "
+                         f"answer it and its row says {outcome}")
+        if outcome != "unanswered" and pair in claimed_by_items:
+            error("R14", f"commitment {show(pair)}: item {', '.join(claimed_by_items[pair])} leaves it "
+                         f"unanswered and its row says {outcome}")
+
+    for pair in sorted((claimed_by_findings.keys() | claimed_by_items.keys()) - by_pair.keys()):
+        error("R14", f"commitment {show(pair)} is claimed in plan_origin and has no row in plan_followups")
+
+    for i in items:
+        if i.get("gap_reason") != "commitment_unanswered":
+            continue
+        causes = {by_pair[key(p)].get("cause") for p in i["plan_origin"] if key(p) in by_pair}
+        if len(causes) > 1:
+            error("R14", f"item {i['id']} groups commitments with different causes "
+                         f"({', '.join(sorted(c for c in causes if c))}): one item per cause")
+        if full and not i.get("description", "").strip():
+            error("R14", f"item {i['id']}: an unanswered commitment without a description of why")
+
+
+OTHER_GAP_MIN_CHARS = 10
+# El mismo conjunto que el port TS: str.isspace y el \s de JS no coinciden
+# (U+0085, U+FEFF), y una regla que mide lo blanco distinto en cada lado diverge.
+WHITESPACE = frozenset(" \t\n\v\f\r\u00a0\u1680\u2028\u2029\u202f\u205f\u3000"
+                       + "".join(chr(c) for c in range(0x2000, 0x200B)))
+
+
+def visible_chars(text: str) -> int:
+    return sum(ch not in WHITESPACE for ch in text)
+
+
+def _other_gap_errors(a: dict, error) -> None:
+    minimized = a["profile"] == "minimized"
+    for i in a["residue"].get("items", []):
+        other = i["class"] == "execution_gap" and i.get("gap_reason") == "other"
+        if "description_hash" in i and not (minimized and other):
+            error("R15", f"item {i['id']}: description_hash stands only for the description of an "
+                         "'other' execution gap in the minimized profile")
+        if not other:
+            continue
+        if minimized:
+            if "description_hash" not in i:
+                error("R15", f"item {i['id']}: an 'other' execution gap in the minimized profile carries "
+                             "description_hash, the sha256 of its description kept aside")
+        elif visible_chars(i.get("description", "")) < OTHER_GAP_MIN_CHARS:
+            error("R15", f"item {i['id']}: an 'other' execution gap needs a description of at least "
+                         f"{OTHER_GAP_MIN_CHARS} characters besides whitespace: 'other' does not say which gap")
+
+
+# ASCII digits and fullmatch, for the reasons VERSION_FORM gives: `\d` takes any
+# Unicode digit and `match` lets a trailing line break through.
+DATE_TIME_FORM = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]+))?"
+    r"(?:[Zz]|([+-])([0-9]{2}):([0-9]{2}))"
+)
+
+
+def date_time_problem(value: str) -> str | None:
+    """Why `value` is not an RFC 3339 date-time with its zone, or None when it is.
+
+    Arithmetic over the digits and no date library: both implementations have to
+    accept the same strings, and `datetime` and the `Date` of JS disagree at the
+    edges, where one refuses year 0000 and the other rolls 30 February into
+    March. A leap second and year 0000 are refused, though RFC 3339 has both:
+    neither type can hold 23:59:60, `datetime` cannot hold year 0000, and a
+    value its readers cannot represent is not one to hand them as valid.
+    """
+    m = DATE_TIME_FORM.fullmatch(value)
+    if m is None:
+        return "is not an RFC 3339 date-time with its zone, as in 2026-07-15T18:40:00-03:00"
+    year, month, day, hour, minute, second = (int(m.group(k)) for k in range(1, 7))
+    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+    days = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    if year == 0:
+        return "names year 0000, which the readers of this field cannot hold"
+    if not 1 <= month <= 12 or not 1 <= day <= days[month - 1]:
+        return "names a date that does not exist"
+    if hour > 23 or minute > 59 or second > 59:
+        return "names a time that does not exist"
+    if m.group(8) is not None and (int(m.group(9)) > 23 or int(m.group(10)) > 59):
+        return "names a zone offset that does not exist"
+    return None
+
+
+def parse_date_time(value: str) -> datetime | None:
+    """The instant a date-time that passes `date_time_problem` names.
+
+    For the readers: `datetime.fromisoformat` does not read everything the rule
+    admits (a lowercase `z`, a fraction that is not three or six digits before
+    Python 3.11), and a declaration the validator accepted is not one the report
+    gets to call undated. None for what the rule refuses.
+    """
+    if date_time_problem(value) is not None:
+        return None
+    m = DATE_TIME_FORM.fullmatch(value)
+    year, month, day, hour, minute, second = (int(m.group(k)) for k in range(1, 7))
+    micro = int((m.group(7) or "")[:6].ljust(6, "0"))
+    offset = timedelta(0)
+    if m.group(8) is not None:
+        offset = timedelta(hours=int(m.group(9)), minutes=int(m.group(10)))
+        if m.group(8) == "-":
+            offset = -offset
+    return datetime(year, month, day, hour, minute, second, micro, tzinfo=timezone(offset))
+
+
+def _date_time_errors(a: dict, error) -> None:
+    """R16: what the schema calls `format: date-time` is a date-time.
+
+    In Draft 2020-12 `format` is an annotation, so the schema layer let "ayer"
+    through and the report had to guess the date. The format checker of
+    jsonschema would not close it: it checks date-time only when an optional
+    package is installed and passes everything in silence when it is not, so
+    the verdict would follow whatever pip resolved.
+    """
+    dated = [("event.created_at", a["event"]["created_at"])]
+    dated += [(f"item {i['id']}: lead_acceptance.date", i["lead_acceptance"]["date"])
+              for i in a["residue"].get("items", []) if "lead_acceptance" in i]
+    for where, value in dated:
+        problem = date_time_problem(value)
+        if problem is not None:
+            error("R16", f"{where} {problem}: got {value!r}")
 
 
 def rule_errors(a: dict) -> list[str]:
@@ -412,6 +608,11 @@ def rule_errors(a: dict) -> list[str]:
                 error("R9", f"item {i['id']}: evidence with text or link in the minimized profile (hash only)")
         if a["event"]["repository"].startswith("http"):
             error("R9", "minimized profile with a clear repository URL (use a hash or opaque identifier)")
+
+    if applies_from(a["schema"], "residue/v0.5"):
+        _plan_followup_errors(a, error)
+        _other_gap_errors(a, error)
+        _date_time_errors(a, error)
 
     return e
 

@@ -38,6 +38,7 @@ from disensor.report import (
     STATE_NAME,
     E,
     Source,
+    report_mode,
     aggregate,
     build_html,
     group_repository,
@@ -47,12 +48,13 @@ from disensor.report import (
     time_series,
     write_html,
 )
-from disensor.rules import load_schema
+from disensor.rules import CURRENT, load_schema
 
 ROOT = Path(__file__).resolve().parents[1]
 RESIDUE = ROOT / ".residue"
 VECTORS = ROOT / "spec" / "vectors"
 EXAMPLES = ROOT / "spec" / "examples"
+CURRENT_TAG = CURRENT.split("/")[1]
 
 
 def artifact(version: str, name: str) -> dict:
@@ -485,10 +487,47 @@ def test_the_board_counts_process_health_over_the_events_that_declare_the_field(
     assert (h["hardening_verified"], h["hardening_declared"]) == (0, 0)
     assert (h["confinement_verified"], h["arbiter"], h["absence"]) == (2, 2, 0)
     board = board_of(build_html(declarations, unreadable, Source(directory=".residue")))
-    assert "1 declaración no trae el campo (v0.2 y v0.3)" in board
-    assert "2 declaraciones no traen el campo (v0.2 y v0.3)" in board
+    assert "1 declaración no trae el campo (v0.3)" in board
+    assert f"2 declaraciones no traen el campo (v0.3 y {CURRENT_TAG})" in board
     assert '<div class="v">1 de 1</div>' in board
     assert '<div class="v">0 de 0</div>' in board
+
+
+def test_a_corpus_of_the_current_version_alone_is_not_told_about_older_versions(tmp_path):
+    """Las dos notas nombraban v0.2 y v0.3 sin mirar el corpus: en un
+    repositorio que solo tiene la versión vigente afirmaban algo falso de sus declaraciones (#183)."""
+    residue = tmp_path / ".residue"
+    write(residue, "a.json", example("example_2_diff_gate.json"))   # vigente, hallazgos sin ubicacion, sin hardening
+    page = html_of(residue)
+    assert "3 hallazgos no registran ubicación." in page
+    assert f"1 declaración no trae el campo ({CURRENT_TAG})" in page
+    assert "v0.2" not in page and "v0.3" not in page and "v0.4" not in page
+
+
+def test_the_location_note_counts_the_findings_that_come_from_v02(tmp_path):
+    residue = tmp_path / ".residue"
+    viejo = artifact("v0.2", "valid_real_01_plan_gate")
+    write(residue, "a.json", viejo)
+    write(residue, "b.json", example("example_2_diff_gate.json"))
+    page = html_of(residue)
+    de_v02 = sum(1 for f in viejo["findings"] if not f.get("location"))
+    assert de_v02
+    assert f"{de_v02 + 3} hallazgos no registran ubicación ({de_v02} de v0.2, que no la traía)." in page
+
+
+def test_every_issue_of_disensor_is_cited_with_its_full_address(tmp_path):
+    """Un `#66` suelto, leido dentro de otro repositorio, nombra el issue que
+    ese repositorio tenga con ese numero; y las dos vistas citaban numeros
+    distintos para el mismo hueco (#183)."""
+    residue = tmp_path / ".residue"
+    write(residue, "a.json", example("example_2_diff_gate.json"))
+    page = html_of(residue)
+    cierres = '<a href="https://github.com/NicolasRocchia/disensor/issues/66" rel="noopener">#66</a>'
+    plana = " ".join(page.split())
+    assert plana.count(f"Es un hueco conocido del esquema (issue {cierres} de disensor)") == 2
+    prosa = re.sub("<(script|style)[ >].*?</(script|style)>", "", page, flags=re.S)
+    assert re.findall("issues? #[0-9]+", prosa) == []
+    assert 'issues/6"' not in page
 
 
 def test_the_board_counts_declarations_per_week_and_names_the_bucket(tmp_path):
@@ -620,6 +659,26 @@ def test_the_footer_names_the_repository_of_the_directory_not_the_one_the_comman
     assert "Generado desde <code>suelto</code> " in page and "en el commit" not in page
 
 
+def test_the_footer_counts_a_submodule_moved_under_the_directory_even_with_ignore_all(tmp_path):
+    from disensor.report import describe_source
+
+    git = lambda cwd, *a: subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True, check=True)
+    sub, repo = tmp_path / "sub", tmp_path / "repo"
+    git_repo(sub)
+    write(sub, "lib.py", "ok")
+    commit_all(sub, "base")
+    git_repo(repo)
+    write(repo / ".residue", "a.json", example("example_2_diff_gate.json"))
+    commit_all(repo, "base")
+    git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub.as_posix(), ".residue/lib")
+    git(repo, "config", "-f", ".gitmodules", "submodule..residue/lib.ignore", "all")
+    commit_all(repo, "submodule")
+    write(repo / ".residue" / "lib", "moved.py", "x")
+    git(repo / ".residue" / "lib", "add", "-A")
+    git(repo / ".residue" / "lib", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "move")
+    assert describe_source(repo / ".residue").uncommitted == 1
+
+
 def test_a_destination_git_tracks_is_never_overwritten(tmp_path, monkeypatch, capsys):
     """El informe es derivado y nunca versionado: un --out equivocado no se
     lleva un archivo trackeado."""
@@ -681,19 +740,66 @@ def test_a_failed_write_leaves_the_previous_report_intact(tmp_path, monkeypatch)
     no deja un archivo truncado que no es ni el viejo ni el nuevo."""
     out = tmp_path / "informe.html"
     write_html(out, "<p>viejo</p>")
-    original = Path.write_bytes
+    original = os.fdopen
 
-    def disk_full(self, data):
-        if self.name.endswith(".tmp"):
-            original(self, data[: len(data) // 2])
+    class DiscoLleno:
+        def __init__(self, f):
+            self.f = f
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.f.close()
+
+        def write(self, data):
+            self.f.write(data[: len(data) // 2])
             raise OSError(28, "No space left on device")
-        return original(self, data)
 
-    monkeypatch.setattr(Path, "write_bytes", disk_full)
+    monkeypatch.setattr(os, "fdopen", lambda fd, mode: DiscoLleno(original(fd, mode)))
     with pytest.raises(OSError):
         write_html(out, "<p>nuevo y mucho mas largo que el anterior</p>")
     assert out.read_text(encoding="utf-8") == "<p>viejo</p>"
-    assert not list(tmp_path.glob("*.tmp"))
+    assert [p.name for p in tmp_path.iterdir()] == ["informe.html"]
+
+
+@pytest.mark.parametrize("plantado", ["archivo", "enlace"])
+def test_a_file_waiting_next_to_the_report_is_not_written_through(tmp_path, plantado):
+    out = tmp_path / "informe.html"
+    ajeno = tmp_path / "ajeno.txt"
+    ajeno.write_text("ajeno", encoding="utf-8")
+    al_lado = tmp_path / "informe.html.tmp"
+    if plantado == "archivo":
+        al_lado.write_text("ajeno", encoding="utf-8")
+    else:
+        try:
+            al_lado.symlink_to(ajeno)
+        except OSError:
+            pytest.skip("this machine does not let the test create a symbolic link")
+    write_html(out, "<p>nuevo</p>")
+    assert out.read_text(encoding="utf-8") == "<p>nuevo</p>" and not out.is_symlink()
+    assert al_lado.read_text(encoding="utf-8") == "ajeno"
+    assert ajeno.read_text(encoding="utf-8") == "ajeno"
+
+
+def test_a_report_written_again_keeps_the_mode_it_had(tmp_path):
+    out = tmp_path / "informe.html"
+    write_html(out, "<p>viejo</p>")
+    os.chmod(out, 0o444)
+    try:
+        assert report_mode(out) == 0o444
+    finally:
+        os.chmod(out, 0o644)
+    if os.name != "nt":
+        os.chmod(out, 0o644)
+        write_html(out, "<p>nuevo</p>")
+        assert out.stat().st_mode & 0o777 == 0o644
+
+
+def test_a_new_report_gets_the_mode_the_umask_leaves():
+    mascara = os.umask(0)
+    os.umask(mascara)
+    assert report_mode(Path("no-existe") / "informe.html") == 0o666 & ~mascara
 
 
 # --- the consent behind the round (#84) ----------------------------------------
@@ -740,3 +846,53 @@ def test_without_a_consent_of_the_shape_new_writes_there_is_no_row(tmp_path, ext
     declarations, unreadable = read_directory(tmp_path / ".residue")
     assert len(declarations) == 1 and not unreadable
     assert "Consentimiento de envío" not in html_of(tmp_path / ".residue")
+
+
+def test_a_link_to_a_declaration_clears_the_filter_that_hides_it(tmp_path):
+    """El enlace abria un bloque que el filtro activo dejaba oculto: la pestaña
+    cambiaba y la declaracion no aparecia (#184). Sin motor de JS en la suite,
+    se fija la estructura de la que depende: las dos entradas (el clic y el
+    `#d-<id>` de la URL) pasan por la misma funcion, que limpia el buscador y la
+    casilla cuando el destino esta oculto, y los controles que nombra existen."""
+    residue = tmp_path / ".residue"
+    write(residue, "a.json", example("example_2_diff_gate.json"))
+    page = html_of(residue)
+    funcion = page.split("function mostrarDecl(el){", 1)[1].split("\n  }\n", 1)[0]
+    oculto = funcion.split("if(el.hidden){", 1)[1].split("}", 1)[0]
+    assert 'q.value = ""' in oculto and "soloAtencion = false" in oculto and "filtrarDecls()" in oculto
+    assert "el.open = true" in funcion.split("if(el.hidden){", 1)[1].split("}", 1)[1]
+    assert page.count(".open = true") == 1
+    assert page.count("mostrarDecl(") == 3
+    for control in ('id="q"', 'id="f-atencion"', 'id="lista"'):
+        assert control in page
+
+
+def test_an_absence_with_items_lists_them_in_its_card(tmp_path):
+    a = example("example_2_diff_gate.json")
+    a["residue"]["declared_absence"] = True
+    write(tmp_path / ".residue", f"{a['event']['event_id']}.json", a)
+    page = html_of(tmp_path / ".residue")
+    tarjeta = page.split('<p class="ausencia">', 1)[1].split("</details>", 1)[0]
+    for item in a["residue"]["items"]:
+        assert E(item["description"]) in tarjeta
+
+
+def test_the_report_and_the_pr_comment_agree_on_what_a_link_is(tmp_path):
+    """El comentario del PR aceptaba el esquema sin distinguir mayusculas y el
+    informe no: `HTTPS://...` salia como enlace en uno y como texto en el otro,
+    y no contaba entre las deudas con enlace (#206). Los dos preguntan ahora a
+    la misma funcion, y esto fija que sigan coincidiendo."""
+    from disensor.render import _evidence_link
+    from disensor.report import _link
+
+    deuda = "HTTPS://Ejemplo.invalid/deuda/1"
+    a = example("example_2_diff_gate.json")
+    a["findings"][0].update(final_state="debt_recorded", debt_id=deuda)
+    write(tmp_path / ".residue", f"{a['event']['event_id']}.json", a)
+    page = html_of(tmp_path / ".residue")
+    assert f'<a href="{deuda}" rel="noopener">' in page
+    assert "1 con enlace, 0 con etiqueta a mano" in page
+
+    for valor in (deuda, "http://ejemplo.invalid", "https://ejemplo.invalid/a\nb", "javascript:alert(1)",
+                  "ftp://ejemplo.invalid", "deuda-12", " https://ejemplo.invalid"):
+        assert _link(valor).startswith("<a ") == _evidence_link(valor).startswith("["), valor

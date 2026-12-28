@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import re
 
+from .commitments import is_commitment
+from .rules import applies_from
+
 MARKER = "<!-- disensor-gate -->"
 
 # El comentario del PR y el resumen del job son markdown que GitHub renderiza, y
@@ -26,10 +29,15 @@ _BACKTICKS = re.compile(r"`+")
 # vuelve a leer como markdown, y un `<!--` ahi escondia texto (medido).
 _MAX_FENCE = 80
 _BLOCK_START = re.compile(r"^( {0,3})([-+#]|[0-9]{1,9}(?=[.)]))")
-# Solo http(s) es enlace, como en el informe HTML; el esquema no distingue
-# mayusculas, y GitHub conserva `HTTPS://` como enlace (medido).
+# Solo http(s) es enlace; el esquema no distingue mayusculas, y GitHub conserva
+# `HTTPS://` como enlace (medido).
 _LINKABLE = re.compile(r"^https?://", re.IGNORECASE)
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def is_link(text: str) -> bool:
+    """Whether a declared value is shown as a link. The comment of the PR and the HTML report both ask here."""
+    return bool(_LINKABLE.match(text)) and not _CONTROL.search(text)
 
 
 def _plain(s: str, brackets: bool = False) -> str:
@@ -75,9 +83,18 @@ def _plain(s: str, brackets: bool = False) -> str:
             out.append("\\:")
         elif ch == "." and s[max(0, i - 3):i].lower() == "www":
             out.append("\\.")
+        elif ch == "@" and _ascii_word(nxt, underscore=False) and not _ascii_word(prev):
+            # Una mencion notifica a esa persona cada vez que el gate comenta,
+            # y la barra no la corta (medido). Despues de una letra o un numero
+            # ASCII, o de `_`, GitHub no la arma: un correo queda como esta.
+            out.append("<span>@</span>")
         else:
             out.append(ch)
     return "".join(out)
+
+
+def _ascii_word(ch: str, underscore: bool = True) -> bool:
+    return bool(ch) and ch.isascii() and (ch.isalnum() or (underscore and ch == "_"))
 
 
 def _line(s: str) -> str:
@@ -150,7 +167,7 @@ def md_code(value) -> str:
 def _evidence_link(link: str) -> str:
     """The link with its destination as the visible text, so it cannot say something else."""
     text = "<br>".join(_plain(part, brackets=True) for part in _LINE_BREAK.split(link))
-    if not _LINKABLE.match(link) or _CONTROL.search(link):
+    if not is_link(link):
         return text
     # En el destino se leen escapes y entidades: estos cuatro llegan tal cual.
     destination = (
@@ -193,6 +210,8 @@ def _item_line(item: dict, profile: str) -> str:
         about.append(f"finding {md_literal(item['finding_ref'])}")
     if item.get("reviewer_ref"):
         about.append(f"reviewer {md_literal(item['reviewer_ref'])}")
+    about += [f"commitment {md_literal(p['finding'])} of plan {md_code(p['plan_event'][:8])}"
+              for p in item.get("plan_origin") or []]
     ref = f" ({', '.join(about)})" if about else ""
     detail = ""
     if profile == "full" and item.get("description"):
@@ -233,6 +252,20 @@ def _counts_summary(a: dict) -> str:
     return f"{c['total_findings']} findings: {detail}."
 
 
+def _followup_pair(row: dict) -> str:
+    cause = f" ({md_literal(row['cause'].replace('_', ' '))})" if row.get("cause") else ""
+    return md_code(f"{row['plan_event'][:8]} {row['finding']}") + cause
+
+
+def _followup_line(rows: list[dict]) -> str:
+    parts = []
+    for outcome in ("confirmed", "finding", "unanswered"):
+        pairs = [_followup_pair(r) for r in rows if r["outcome"] == outcome]
+        if pairs:
+            parts.append(f"{outcome}: {', '.join(pairs)}")
+    return "Plan follow-up: " + "; ".join(parts) + "."
+
+
 def render_artifact(a: dict) -> str:
     ev = a["event"]
     ac = a["actors"]
@@ -259,13 +292,23 @@ def render_artifact(a: dict) -> str:
     if ev["abbreviated_path"].get("used"):
         justification = md_literal(ev["abbreviated_path"].get("justification", ""))
         lines.append(f"Abbreviated path used. Justification: {justification}")
+    commitments = [f["id"] for f in a.get("findings") or [] if ev["gate"] == "plan"
+                   and applies_from(a["schema"], "residue/v0.5") and is_commitment(f)]
+    if commitments:
+        lines.append(f"Leaves {len(commitments)} commitment(s) for the diff of this pull request, "
+                     f"not closed until it answers them: {', '.join(md_literal(c) for c in commitments)}.")
+    if a.get("plan_followups"):
+        lines.append(_followup_line(a["plan_followups"]))
     lines.append("")
     residue = a["residue"]
+    items = residue.get("items") or []
+    # El esquema v0.4 admite una ausencia sin texto y con items: se muestra lo
+    # que dice, contradiccion incluida, para que el arbitro la vea.
     if residue.get("declared_absence"):
-        lines.append(f"**No residue.** Express declaration: {md_literal(residue['declaration'])}")
-    else:
+        lines.append(f"**No residue.** Express declaration: {md_literal(residue.get('declaration'))}")
+    if items or not residue.get("declared_absence"):
         lines.append("**Declared residue** (what the round leaves for a person to look at):")
-        for item in residue["items"]:
+        for item in items:
             lines.append(_item_line(item, a["profile"]))
     return "\n".join(lines)
 

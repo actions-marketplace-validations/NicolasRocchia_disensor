@@ -6,7 +6,7 @@ That is the difference between asking "does this repository contain a valid
 declaration" and asking "did this PR declare what it is merging", which is the
 only question worth a green check.
 
-Per artifact (on top of R0 to R10 of rules.py):
+Per artifact (on top of R0 to R16 of rules.py):
   G2: the artifact level matches the level declared in the repository.
   G3: Level A blocked while governance is not validated (section 3.1).
   G4: confinement policy per level (section 10).
@@ -22,26 +22,41 @@ Per PR:
   G7: integration witness. Coverage alone is satisfiable by a mosaic: two side
       branches reviewed separately and merged without reviewing the integration,
       where each artifact qualifies for its own path and nobody ever saw the
-      combined tree. So one artifact must qualify for every changed ordinary path.
+      combined tree. So one artifact must qualify for every changed path the
+      scope policy demands a review for. A path the policy exempts asks for no
+      declaration and does not unseat the witness either. One that changed after
+      the review does, even if it went back to its state at the base and left the
+      diff of the PR: the tree that is merged is not the one reviewed.
   G8: evidence is append-only, and event ids are unique against history.
   G9: a declaration the PR adds states the current schema version. Superseded
       versions stay readable so history is never rewritten; that readability is
       not a way to keep emitting under the older, weaker rules.
+  G10: plan follow-up. Every commitment of a plan this PR declares has a row
+      with its current fingerprint in a diff declaration that witnesses the PR,
+      and no row answers a pair that is not one. Without plans and without
+      rows it does nothing; without a diff witness it says it did not evaluate.
 
 The honest limit inherited from the protocol has not moved: the machine detects
 the empty field and the generic marker, not the false declaration.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import re
+import traceback
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from . import gitctx
-from .render import MARKER, md_literal, render_comment
+from .commitments import commitments_of
+from .cost import reviewer_floor_warning
+from .render import MARKER, md_code, md_literal, render_comment
 from .report import after_gate
 from .rules import CURRENT, load_schema, validate_artifact
 from .scope import DEFAULT_SCOPE, ScopeError, accepts_for, floor_patterns, validate_scope
@@ -65,6 +80,8 @@ KNOWN_CONFIG_KEYS = {"criticality_level", "level_A_enabled", "gate"}
 CURRENT_SCHEMA = CURRENT
 
 KNOWN_GATE_KEYS = {"required", "level_A_accepted_confinement", "warn_unverified_confinement", "scope"}
+
+UNDECIDABLE = 6
 
 
 class GateFailure(Exception):
@@ -121,6 +138,7 @@ class Artifact:
     errors: list[str] = field(default_factory=list)
     changed_after: set[str] = field(default_factory=set)
     in_range: bool = False
+    reviewed_head: str = ""
     range_reason: str = ""
 
     @property
@@ -280,19 +298,168 @@ def load_config_at(rev: str, config_path: str, repo_dir: Path) -> tuple[dict, st
     return merge_config(raw), f"policy read from {config_path} at the tip of the target branch"
 
 
-def pr_range(base: str | None, head: str | None) -> tuple[str | None, str | None]:
-    if base and head:
-        return base, head
+GITHUB_API = "https://api.github.com"
+_OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+SIN_VEREDICTO = "Without the current base of the pull request there is no verdict"
+
+
+@dataclass(frozen=True)
+class PullRequest:
+    number: int
+    repo: str
+    base_ref: str
+    head_sha: str
+
+
+def _event() -> object:
     event_path = os.environ.get("GITHUB_EVENT_PATH")
-    if event_path and Path(event_path).exists():
-        with open(event_path, encoding="utf-8") as f:
-            event = json.load(f)
-        pr = event.get("pull_request") or {}
-        return (
-            base or (pr.get("base") or {}).get("sha"),
-            head or (pr.get("head") or {}).get("sha"),
+    if not (event_path and Path(event_path).exists()):
+        return {}
+    with open(event_path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _api_json(path: str, what: str) -> object:
+    token = os.environ.get("GITHUB_TOKEN")
+    if not token:
+        raise GateFailure(
+            f"the gate reads {what} from the GitHub API, and GITHUB_TOKEN is not set. Pass the "
+            "token, as the action does, or explicit --base and --head"
         )
-    return base, head
+    api = (os.environ.get("GITHUB_API_URL") or GITHUB_API).rstrip("/")
+    req = urllib.request.Request(f"{api}{path}", headers={
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "disensor-gate",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as exc:
+        raise GateFailure(
+            f"the GitHub API answered HTTP {exc.code} to reading {what}. {SIN_VEREDICTO}"
+        ) from exc
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+        raise GateFailure(f"the GitHub API could not be read for {what} ({exc}). {SIN_VEREDICTO}") from exc
+
+
+def current_pull_request(event: dict) -> PullRequest:
+    pr = event.get("pull_request") or {}
+    number = pr.get("number") if isinstance(pr, dict) else None
+    repository = event.get("repository") or {}
+    repo = os.environ.get("GITHUB_REPOSITORY") or (
+        repository.get("full_name") if isinstance(repository, dict) else None
+    )
+    if not isinstance(number, int) or isinstance(number, bool) or not isinstance(repo, str) or not repo:
+        raise GateFailure(
+            "the event names no pull request number or no repository, so the current base of "
+            "the pull request cannot be read"
+        )
+    que = f"pull request #{number} of {repo}"
+    data = _api_json(f"/repos/{repo}/pulls/{number}", que)
+    if not isinstance(data, dict):
+        data = {}
+    base = data.get("base")
+    head = data.get("head")
+    base_repo = base.get("repo") if isinstance(base, dict) else None
+    base_ref = base.get("ref") if isinstance(base, dict) else None
+    head_sha = head.get("sha") if isinstance(head, dict) else None
+    if not (
+        data.get("number") == number
+        and isinstance(base_repo, dict)
+        and isinstance(base_repo.get("full_name"), str)
+        and base_repo["full_name"].lower() == repo.lower()
+        and isinstance(base_ref, str) and base_ref
+        and isinstance(head_sha, str) and _OID.fullmatch(head_sha)
+    ):
+        raise GateFailure(
+            f"the GitHub API answered for {que} with something that is not that pull request. "
+            f"{SIN_VEREDICTO}"
+        )
+    return PullRequest(number=number, repo=repo, base_ref=base_ref, head_sha=head_sha)
+
+
+def branch_tip(repo: str, branch: str) -> str:
+    # La punta de la rama y no el `base.sha` del pull request: de ese no esta
+    # probado que siga cada push al destino, y la politica que manda es la de
+    # la punta sobre la que se va a mergear.
+    que = f"the branch {branch} of {repo}"
+    data = _api_json(f"/repos/{repo}/git/ref/heads/{urllib.parse.quote(branch, safe='/')}", que)
+    obj = data.get("object") if isinstance(data, dict) else None
+    sha = obj.get("sha") if isinstance(obj, dict) else None
+    if not (
+        isinstance(data, dict)
+        and data.get("ref") == f"refs/heads/{branch}"
+        and isinstance(obj, dict) and obj.get("type") == "commit"
+        and isinstance(sha, str) and _OID.fullmatch(sha)
+    ):
+        raise GateFailure(
+            f"the GitHub API answered for {que} with something that is not the tip of that "
+            f"branch. {SIN_VEREDICTO}"
+        )
+    return sha
+
+
+def pr_range(base: str | None, head: str | None) -> tuple[str | None, str | None, bool]:
+    # Un rango explicito no vuelve soportada a la cola: un workflow que le pasa
+    # al gate el base_sha y el head_sha del grupo pide justo lo que no se juzga.
+    queued = os.environ.get("GITHUB_EVENT_NAME") == "merge_group"
+    if base and head and not queued:
+        return base, head, False
+    event = {} if queued else _event()
+    if queued or (isinstance(event, dict) and "merge_group" in event):
+        raise GateFailure(
+            "this is a merge_group event, and the merge queue is not supported. The range of a "
+            "merge group can gather several pull requests, so membership, coverage and the "
+            "integration witness (G5 to G7) would be judged over commits no pull request gate "
+            "saw together. Run the gate on pull_request with a strict required check; a queue "
+            "that waits for this check will not get a verdict from it."
+        )
+    if isinstance(event, dict) and event:
+        pr = event.get("pull_request") or {}
+        head = head or (pr.get("head") or {}).get("sha")
+        # La base no sale del payload: un re-run lo reusa entero, y tras un
+        # cambio de destino su base es la de otra rama, con otra politica.
+        if not base and pr:
+            actual = current_pull_request(event)
+            return branch_tip(actual.repo, actual.base_ref), head, True
+        return base, head, False
+    return base, head, False
+
+
+def is_immediate_json(path: str, evidence_root: str) -> bool:
+    """Whether a path git lists is a `.json` directly under the evidence directory.
+
+    The one reading of "this could be a declaration" by its place, shared by
+    what a PR adds and by the history its ids are checked against. A
+    subdirectory is not evidence in either: its files enter as ordinary
+    changes, so they cannot later count as records the gate has to parse.
+    """
+    prefix = evidence_root + "/"
+    relative = path[len(prefix):] if path.startswith(prefix) else ""
+    return bool(relative) and "/" not in relative and relative.endswith(".json")
+
+
+REGULAR_FILE_MODES = ("100644", "100755")
+
+
+def evidence_files(rev: str, evidence_root: str, repo_dir: Path) -> list[tuple[str, str]]:
+    """(oid, path) of the files at `rev` that can be declarations.
+
+    Place and kind, as `classify_changes` reads what a PR adds: an immediate
+    `.json` that is a regular file. Every reader of the evidence at a
+    revision goes through here, the ids the gate takes as used, the panel and
+    the report. A symlink or a gitlink under such a name entered as an
+    ordinary change. Read as history it failed every later PR, and no PR
+    could take it out, because removing what is under the evidence directory
+    is a mutation; and git hands over the blob of a symlink like any other,
+    so one whose target text is a declaration would be shown as evidence the
+    gate never admitted.
+    """
+    return [(oid, path) for mode, oid, path in gitctx.tree_files(rev, evidence_root, repo_dir)
+            if mode in REGULAR_FILE_MODES and is_immediate_json(path, evidence_root)]
 
 
 def classify_changes(
@@ -315,15 +482,45 @@ def classify_changes(
         if gitctx.path_exists(merge_base, path, repo_dir):
             mutations.append(path)
             continue
-        relative = path[len(prefix):]
         entry = gitctx.tree_entry(head, path, repo_dir)
-        is_immediate_json = "/" not in relative and relative.endswith(".json")
-        is_regular_blob = entry is not None and entry[1] == "blob" and entry[0] in ("100644", "100755")
-        if is_immediate_json and is_regular_blob:
+        if is_immediate_json(path, evidence_root) and entry is not None and entry[0] in REGULAR_FILE_MODES:
             new_artifacts.append(path)
         else:
             ordinary.append(path)
     return new_artifacts, mutations, ordinary
+
+
+def pr_declarations(artifacts: list[Artifact], new_paths: list[str], evidence_root: str, merge_base: str,
+                    head: str, repo_dir: Path) -> set[str]:
+    # Ademas de las nuevas, las que el PR agrego y saco antes del merge: es lo
+    # que se hace con una que quedo fuera de rango tras mergear el destino, y
+    # como no esta ni en la base ni en el head no toca el arbol que se mergea.
+    # Solo si lo que vio cada revision que la tiene detras era una declaracion:
+    # un JSON cualquiera bajo la evidencia puede ser algo que el codigo lee.
+    out = set(new_paths)
+    for path in set().union(*(a.changed_after for a in artifacts)) - out:
+        if (is_immediate_json(path, evidence_root)
+                and not gitctx.path_exists(merge_base, path, repo_dir)
+                and not gitctx.path_exists(head, path, repo_dir)
+                and all(_was_declaration(a.reviewed_head, path, repo_dir)
+                        for a in artifacts if path in a.changed_after)):
+            out.add(path)
+    return out
+
+
+def _was_declaration(rev: str, path: str, repo_dir: Path) -> bool:
+    entry = gitctx.tree_entry(rev, path, repo_dir)
+    if entry is None or entry[0] not in REGULAR_FILE_MODES:
+        return False
+    try:
+        data = json.loads(gitctx.show_text(rev, path, repo_dir))
+    except (json.JSONDecodeError, gitctx.GitError, UnicodeDecodeError):
+        return False
+    if not isinstance(data, dict) or validate_artifact(data):
+        return False
+    event = data.get("event")
+    event_id = event.get("event_id") if isinstance(event, dict) else None
+    return is_canonical_uuid(event_id) and PurePosixPath(path).name == f"{event_id}.json"
 
 
 def check_range_membership(a: Artifact, merge_base: str, head: str, repo_dir: Path) -> None:
@@ -334,9 +531,9 @@ def check_range_membership(a: Artifact, merge_base: str, head: str, repo_dir: Pa
     """
     declared = a.event.get("head_commit", "")
     try:
-        reviewed_head = gitctx.resolve_commit(declared, repo_dir)
-    except gitctx.GitError:
-        a.range_reason = f"[G5] reviewed commit {declared} does not resolve in this repository"
+        reviewed_head = gitctx.resolve_declared_commit(declared, repo_dir)
+    except gitctx.GitError as exc:
+        a.range_reason = f"[G5] reviewed commit {declared} does not resolve in this repository: {exc}"
         return
     if not gitctx.is_ancestor(merge_base, reviewed_head, repo_dir) or not gitctx.is_ancestor(reviewed_head, head, repo_dir):
         a.range_reason = f"[G5] reviewed commit {declared} is not part of this PR"
@@ -350,9 +547,9 @@ def check_range_membership(a: Artifact, merge_base: str, head: str, repo_dir: Pa
             )
             return
         try:
-            reviewed_base = gitctx.resolve_commit(declared_base, repo_dir)
-        except gitctx.GitError:
-            a.range_reason = f"[G5] base_commit {declared_base} does not resolve in this repository"
+            reviewed_base = gitctx.resolve_declared_commit(declared_base, repo_dir)
+        except gitctx.GitError as exc:
+            a.range_reason = f"[G5] base_commit {declared_base} does not resolve in this repository: {exc}"
             return
         if reviewed_base != merge_base:
             a.range_reason = (
@@ -360,6 +557,7 @@ def check_range_membership(a: Artifact, merge_base: str, head: str, repo_dir: Pa
                 f"({merge_base[:7]}): the diff that is going to be merged is not the one reviewed"
             )
             return
+    a.reviewed_head = reviewed_head
     a.changed_after = gitctx.changed_paths(reviewed_head, head, repo_dir)
     a.in_range = True
 
@@ -412,7 +610,10 @@ def judge_artifact(artifact: Artifact, path: str, config: dict, historical: set[
             f"[G8] event_id '{artifact.event_id}' is not a canonical UUID. Identity has to have "
             "one spelling: otherwise the same event written differently looks like two."
         )
-    if Path(path).name != f"{artifact.event_id}.json":
+    # PurePosixPath: the path comes from git, where only `/` separates. With
+    # Path, a backslash in the name is a separator on Windows and the verdict
+    # depends on where the gate runs.
+    if PurePosixPath(path).name != f"{artifact.event_id}.json":
         own.append(f"[G8] the file has to be named `{artifact.event_id}.json`")
     # Checked against history AND against the artifacts this same PR already
     # added: two files in one PR can spell the same id differently and each
@@ -459,6 +660,9 @@ def judge_artifact(artifact: Artifact, path: str, config: dict, historical: set[
             warnings.append(
                 f"{path}: confinement of reviewer {r['reviewer_id']} without post-run verification"
             )
+    floor = reviewer_floor_warning(artifact.data)
+    if floor:
+        warnings.append(f"{path}: {floor}")
 
     check_range_membership(artifact, merge_base, head, repo_dir)
     if artifact.range_reason:
@@ -518,14 +722,22 @@ def resolve_context(directory, config_path, base, head, repo_dir: Path) -> GateC
     evidence_root = canonical_repo_path(directory, root, "--directory")
     cfg_path = canonical_repo_path(config_path, root, "--config")
 
-    base, head = pr_range(base, head)
+    base, head, base_from_api = pr_range(base, head)
     if not base or not head:
         raise GateFailure(
             "the PR range is missing. The gate runs on pull_request events, or with explicit "
             "--base and --head. Without a range there is nothing to decide, and a control that "
             "cannot decide does not pass."
         )
-    base_oid = gitctx.resolve_commit(base, repo_dir)
+    try:
+        base_oid = gitctx.resolve_commit(base, repo_dir)
+    except gitctx.GitError as exc:
+        if not base_from_api:
+            raise
+        raise GateFailure(
+            f"the current base of the pull request, {base}, is not in this checkout: the target "
+            "branch moved after it was fetched. Run the gate again"
+        ) from exc
     head_oid = gitctx.resolve_commit(head, repo_dir)
     try:
         mb = gitctx.merge_base(base_oid, head_oid, repo_dir)
@@ -633,9 +845,18 @@ def review_requirement(directory, config_path, base, head, repo_dir: Path):
     return ctx, classify_requirement(ctx)
 
 
-def evaluate_coverage(
+@dataclass(frozen=True)
+class Coverage:
+    errors: list[str]
+    notes: list[str]
+    demanding: list[str]
+    witnesses: list[Artifact]
+
+
+def assess_coverage(
     artifacts: list[Artifact], ordinary: list[str], config: dict, evidence_root: str, config_path: str,
-) -> tuple[list[str], list[str], list[str]]:
+    declarations: set[str],
+) -> Coverage:
     """G1, G6 and G7: every path covered, and somebody saw the whole final tree.
 
     El alcance por ruta lo resuelve `accepts_for`, la misma funcion que usa
@@ -652,13 +873,14 @@ def evaluate_coverage(
     for path in ordinary:
         allowed, rule = accepts_for(path, scope, floor)
         accepts[path] = allowed
-        notes.append(f"`{path}`: {', '.join(allowed) if allowed else 'exempt'} (rule `{rule}`)")
+        accepted = ", ".join(md_literal(g) for g in allowed) if allowed else "exempt"
+        notes.append(f"{md_code(path)}: {accepted} (rule {md_code(rule)})")
 
     demanding = [p for p in ordinary if accepts[p]]
     if not demanding:
         # Every changed path is exempt by a policy someone wrote in the base on
         # purpose. Demanding a declaration anyway would contradict the exemption.
-        return errors, notes, demanding
+        return Coverage(errors, notes, demanding, [])
 
     if not usable:
         errors.append(
@@ -666,7 +888,7 @@ def evaluate_coverage(
             "declaration. The declaration lists concrete residue or says explicitly that "
             "there was none; an empty field is not a declaration."
         )
-        return errors, notes, demanding
+        return Coverage(errors, notes, demanding, [])
 
     for path in demanding:
         if not any(a.gate in accepts[path] and a.qualifies_for(path) for a in usable):
@@ -690,34 +912,132 @@ def evaluate_coverage(
             "[G7] the changed paths admit no common gate, so no single review can witness "
             "the integrated tree. Split the PR or widen the scope policy."
         )
-        return errors, notes, demanding
+        return Coverage(errors, notes, demanding, [])
 
-    witnesses = [
-        a for a in usable
-        if a.gate in required_gates and a.in_range and not (set(ordinary) & a.changed_after)
-    ]
-    if not witnesses:
+    # El testigo tiene que haber visto el arbol que se mergea, y una ruta que
+    # cambio despues de su ronda y volvio a la base ya no esta en `demanding`
+    # pero igual cambia ese arbol. Lo unico que se commitea despues sin
+    # cambiarlo son las declaraciones del PR.
+    declarations = set(declarations)
+
+    def changed_behind(a: Artifact) -> set[str]:
+        return {p for p in a.changed_after - declarations if accepts_for(p, scope, floor)[0]}
+
+    candidates = [a for a in usable if a.gate in required_gates and a.in_range]
+    witnesses = [a for a in candidates if not changed_behind(a)]
+    reverted = sorted({p for a in candidates for p in changed_behind(a) - set(ordinary)})
+    if not witnesses and reverted and not any(set(demanding) & a.changed_after for a in candidates):
+        shown = ", ".join(md_code(p) for p in reverted[:5])
+        more = f" and {len(reverted) - 5} more" if len(reverted) > 5 else ""
+        errors.append(
+            f"[G7] {shown}{more} changed after the review that would witness this PR "
+            f"({', '.join(a.event_id[:8] for a in candidates)}) and is back to its state at the "
+            "base, so it is not in the diff of the PR. The tree that is going to be merged is "
+            "not the one that was reviewed: one review has to reach the head."
+        )
+    elif not witnesses:
         errors.append(
             "[G7] no declaration saw the final tree of this PR. Coverage path by path is not "
             "enough: two side branches reviewed separately and then merged cover every path "
             "between them while nobody reviewed the integration. One review "
-            f"({' or '.join(sorted(required_gates))}) has to reach the head with no changed path "
-            "left behind it."
+            f"({' or '.join(sorted(required_gates))}) has to reach the head with no path that "
+            "requires review changed behind it."
         )
-    return errors, notes, demanding
+    return Coverage(errors, notes, demanding, witnesses)
 
 
-def post_comment(body: str) -> str:
+FOLLOWUP_PRECEDENCE = ("unanswered", "finding", "confirmed")
+
+
+@dataclass(frozen=True)
+class Followup:
+    errors_by_file: dict[str, list[str]]
+    notes: list[str]
+    outcomes: dict[tuple[str, str], str]
+    evaluated: bool
+
+    @property
+    def errors(self) -> list[str]:
+        return [f"`{path}`: {e}" for path, errs in self.errors_by_file.items() for e in errs]
+
+
+def _commitment_name(pair: tuple[str, str]) -> str:
+    return f"{pair[1]} of plan {pair[0][:8]}"
+
+
+def assess_followups(artifacts: list[Artifact], witnesses: list[Artifact]) -> Followup:
+    """G10: what the diff did with each commitment of the plans of this PR.
+
+    Coverage of the set: a commitment needs one row with its current
+    fingerprint among the diff witnesses, and between witnesses the negative
+    answer wins. A row that answers an earlier text does not count.
+    """
+    usable = [a for a in artifacts if a.valid]
+    errors: dict[str, list[str]] = {}
+    notes: list[str] = []
+    commitments = []
+    for a in usable:
+        found, diagnostics = commitments_of(a.data, a.path)
+        commitments.extend(found)
+        for d in diagnostics:
+            if d.reason == "unhashable":
+                errors.setdefault(a.path, []).append(
+                    f"[G10] {d.detail}: the diff cannot answer it by pair and fingerprint")
+            else:
+                notes.append(f"`{a.path}`: {d.detail}")
+    current = {c.pair: c for c in commitments}
+    for a in usable:
+        for row in a.data.get("plan_followups", []):
+            pair = (row["plan_event"], row["finding"])
+            if pair not in current:
+                errors.setdefault(a.path, []).append(
+                    f"[G10] plan_followups answers {_commitment_name(pair)}, which is not a commitment "
+                    "of a plan this pull request declares")
+            elif row["commitment_hash"] != current[pair].commitment_hash:
+                notes.append(f"`{a.path}`: its row for {_commitment_name(pair)} answers an earlier text "
+                             "of the commitment, and does not count")
+    if not commitments:
+        return Followup(errors, notes, {}, False)
+    diff_witnesses = [w for w in witnesses if w.gate == "diff"]
+    if not diff_witnesses:
+        notes.append(f"the follow-up of {len(commitments)} plan commitment(s) was not evaluated: no diff "
+                     "declaration witnesses the tree of this pull request")
+        return Followup(errors, notes, {}, False)
+    outcomes: dict[tuple[str, str], str] = {}
+    for c in commitments:
+        answers = [row["outcome"] for w in diff_witnesses for row in w.data.get("plan_followups", [])
+                   if (row["plan_event"], row["finding"]) == c.pair and row["commitment_hash"] == c.commitment_hash]
+        if answers:
+            outcomes[c.pair] = min(answers, key=FOLLOWUP_PRECEDENCE.index)
+            continue
+        errors.setdefault(c.path, []).append(
+            f"[G10] commitment {c.finding} has no row with its current fingerprint in the diff declaration "
+            f"that witnesses this pull request ({', '.join(w.event_id[:8] for w in diff_witnesses)}). The "
+            "diff says what it did with it: confirmed, a finding with plan_origin, or unanswered with its cause")
+    return Followup(errors, notes, outcomes, True)
+
+
+def followup_lines(followup: Followup) -> list[str]:
+    lines = []
+    for outcome in reversed(FOLLOWUP_PRECEDENCE):
+        pairs = sorted(p for p, o in followup.outcomes.items() if o == outcome)
+        if pairs:
+            lines.append(f"{outcome}: " + ", ".join(md_code(f"{p[0][:8]} {p[1]}") for p in pairs))
+    return lines + [md_literal(n) for n in followup.notes]
+
+
+def post_comment(body: str, judged_head: str) -> str:
     token = os.environ.get("GITHUB_TOKEN")
     repo = os.environ.get("GITHUB_REPOSITORY")
-    event_path = os.environ.get("GITHUB_EVENT_PATH")
-    pr = None
-    if event_path and Path(event_path).exists():
-        with open(event_path, encoding="utf-8") as f:
-            pr = (json.load(f).get("pull_request") or {}).get("number")
+    try:
+        event = _event()
+    except (OSError, ValueError) as exc:
+        return f"the event cannot be read ({exc}): comment not posted"
+    event = event if isinstance(event, dict) else {}
+    pr = (event.get("pull_request") or {}).get("number")
     if not (token and repo and pr):
         return "no token, repository or PR number: comment not posted"
-    api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    api = (os.environ.get("GITHUB_API_URL") or GITHUB_API).rstrip("/")
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
@@ -734,6 +1054,20 @@ def post_comment(body: str) -> str:
              if MARKER in (c.get("body") or "") and (c.get("user") or {}).get("type") == "Bot"),
             None,
         )
+        # Hay un solo comentario del gate por PR: una corrida sobre un head
+        # viejo, un re-run por ejemplo, lo pisaria con el veredicto de otro
+        # arbol. Se mira justo antes de escribir, y aun asi no es atomico.
+        try:
+            actual = current_pull_request(event)
+        except GateFailure as exc:
+            return f"comment not posted: {exc}"
+        if actual.head_sha != judged_head.lower():
+            nota = (
+                f"This run judged {judged_head}, and the pull request is now at {actual.head_sha}: "
+                "the gate's comment is left to the run on the current head."
+            )
+            write_summary(nota)
+            return f"comment not touched. {nota}"
         data = json.dumps({"body": body}).encode("utf-8")
         if existing:
             req = urllib.request.Request(
@@ -759,6 +1093,29 @@ def write_summary(body: str) -> None:
             f.write(body + "\n")
 
 
+SCOPE_LINES_MAX = 50
+SCOPE_CHARS_MAX = 20_000
+
+
+def scope_lines(notes: list[str]) -> list[str]:
+    """The notes of "Scope applied" that fit in the comment, and how many were left out.
+
+    One line per changed path has no ceiling of its own, and GitHub refuses a
+    comment over 65,536 characters: the PR would be left with no comment at all.
+    """
+    shown: list[str] = []
+    used = 0
+    for note in notes:
+        if len(shown) == SCOPE_LINES_MAX or used + len(note) > SCOPE_CHARS_MAX:
+            break
+        shown.append(note)
+        used += len(note)
+    left = len(notes) - len(shown)
+    if left:
+        shown.append(f"and {left} more path(s), judged by the same policy")
+    return shown
+
+
 def run_gate(directory: Path | str, config_path: Path | str, base: str | None,
              head: str | None, repo_dir: Path, post: bool = True,
              report: bool = True, report_out: str | None = None) -> int:
@@ -772,7 +1129,7 @@ def run_gate(directory: Path | str, config_path: Path | str, base: str | None,
         write_summary(body)
         print(body)
         print(f"\n[gate] FAILED: {exc}")
-        return 1
+        return UNDECIDABLE
 
 
 def _run_gate(directory, config_path, base, head, repo_dir: Path, post: bool,
@@ -808,10 +1165,8 @@ def _run_gate(directory, config_path, base, head, repo_dir: Path, post: bool,
     # after this branch was created is just as taken, and reading only the merge
     # base would let an old branch reuse it.
     historical: set[str] = set()
-    for p in gitctx.list_tree(base_oid, evidence_root, repo_dir):
-        if not p.endswith(".json"):
-            continue
-        historical.add(event_key(Path(p).stem))
+    for _oid, p in evidence_files(base_oid, evidence_root, repo_dir):
+        historical.add(event_key(PurePosixPath(p).stem))
         try:
             past = json.loads(gitctx.show_text(base_oid, p, repo_dir))
         except (json.JSONDecodeError, gitctx.GitError, UnicodeDecodeError) as exc:
@@ -837,7 +1192,7 @@ def _run_gate(directory, config_path, base, head, repo_dir: Path, post: bool,
     for path in new_paths:
         try:
             data = json.loads(gitctx.show_text(head_oid, path, repo_dir))
-        except (json.JSONDecodeError, gitctx.GitError) as exc:
+        except (json.JSONDecodeError, gitctx.GitError, UnicodeDecodeError) as exc:
             errors_by_file[path] = [f"invalid JSON: {exc}"]
             continue
         artifact = Artifact(path=path, data=data, errors=validate_artifact(data))
@@ -862,11 +1217,14 @@ def _run_gate(directory, config_path, base, head, repo_dir: Path, post: bool,
             "wave through the PR that fixes the rules it is judging by"
         )
 
+    witnesses: list[Artifact] = []
     if required:
-        coverage_errors, coverage_notes, _demanding = evaluate_coverage(
-            artifacts, ordinary, config, evidence_root, cfg_path
+        coverage = assess_coverage(
+            artifacts, ordinary, config, evidence_root, cfg_path,
+            pr_declarations(artifacts, new_paths, evidence_root, mb, head_oid, repo_dir),
         )
-        gate_errors.extend(coverage_errors)
+        gate_errors.extend(coverage.errors)
+        coverage_notes, witnesses = coverage.notes, coverage.witnesses
     else:
         coverage_notes = []
         warnings.append(
@@ -909,10 +1267,17 @@ def _run_gate(directory, config_path, base, head, repo_dir: Path, post: bool,
     else:
         warnings.append(f"this PR leaves the repository without {cfg_path}")
 
+    followup = assess_followups(artifacts, witnesses)
+    for path, errs in followup.errors_by_file.items():
+        errors_by_file.setdefault(path, []).extend(errs)
+
     body = render_comment([a.data for a in valid], errors_by_file, gate_errors)
     body += f"\n\nPolicy: {policy_note}."
+    seguimiento = followup_lines(followup)
+    if seguimiento:
+        body += "\n\nPlan follow-up:\n" + "\n".join(f"- {line}" for line in seguimiento)
     if coverage_notes:
-        body += "\n\nScope applied:\n" + "\n".join(f"- {n}" for n in coverage_notes)
+        body += "\n\nScope applied:\n" + "\n".join(f"- {n}" for n in scope_lines(coverage_notes))
     if warnings:
         # Un aviso puede citar la declaracion (el reviewer_id) o la
         # configuracion del head: el mismo escape que el resto del comentario (#85).
@@ -920,7 +1285,7 @@ def _run_gate(directory, config_path, base, head, repo_dir: Path, post: bool,
 
     write_summary(body)
     if post:
-        print(f"[gate] {post_comment(body)}")
+        print(f"[gate] {post_comment(body, head_oid)}")
 
     failed = bool(gate_errors or errors_by_file)
     print(body)
@@ -936,13 +1301,20 @@ def _run_gate(directory, config_path, base, head, repo_dir: Path, post: bool,
 
 
 def main_gate(args) -> int:
-    return run_gate(
-        directory=args.directory,
-        config_path=args.config,
-        base=args.base,
-        head=args.head,
-        repo_dir=Path.cwd(),
-        post=not args.no_comment,
-        report=not getattr(args, "no_report", False),
-        report_out=getattr(args, "report_out", None),
-    )
+    # Un crash no puede salir con el 1 de Python: es el codigo del rojo, y un CI
+    # que lee el codigo de salida lo tomaria por un PR que no cumple.
+    try:
+        return run_gate(
+            directory=args.directory,
+            config_path=args.config,
+            base=args.base,
+            head=args.head,
+            repo_dir=Path.cwd(),
+            post=not args.no_comment,
+            report=not getattr(args, "no_report", False),
+            report_out=getattr(args, "report_out", None),
+        )
+    except Exception as exc:
+        traceback.print_exc()
+        print(f"\n[gate] FAILED: unexpected error, no verdict: {type(exc).__name__}: {exc}")
+        return UNDECIDABLE

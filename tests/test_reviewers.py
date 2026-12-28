@@ -140,6 +140,69 @@ def test_with_approval_it_is_registered(capsys, registro_aislado):
     assert "unverified" in capsys.readouterr().out
 
 
+# --- Cómo recibe el material, y cuánto entra (#152) ---------------------------
+
+def test_an_entry_outside_the_catalog_is_inline_and_says_it_has_no_cap(capsys, registro_aislado):
+    """Sin decir otra cosa, un revisor propio recibe el diff adentro del paquete,
+    y sin tope no recibe ningun paquete con material: lo que se le muestra al
+    dueño antes de aprobar lo dice."""
+    assert correr("add", "raro", "--family", "other", "--model", "m", "--yes",
+                  "--stdin", "pack", "--command", sys.executable, "-c", "pass") == 0
+    entrada = json.loads(registro_aislado.read_text(encoding="utf-8"))["reviewers"][0]
+    assert entrada["material"] == "inline"
+    assert "max_inline_bytes" not in entrada
+    salida = capsys.readouterr().out
+    assert "material:   inline" in salida
+    assert "inline cap: NOT SET" in salida
+
+
+def test_the_owner_sets_the_material_and_the_cap_of_their_own_reviewer(capsys, registro_aislado):
+    assert correr("add", "raro", "--family", "other", "--model", "m", "--yes",
+                  "--stdin", "pack", "--material", "agentic", "--max-inline-bytes", "50000",
+                  "--command", sys.executable, "-c", "pass") == 0
+    entrada = json.loads(registro_aislado.read_text(encoding="utf-8"))["reviewers"][0]
+    assert entrada["material"] == "agentic"
+    assert entrada["max_inline_bytes"] == 50000
+    salida = capsys.readouterr().out
+    assert "material:   agentic" in salida and "inline cap: 50000 bytes" in salida
+
+
+@pytest.mark.parametrize("tope", ["0", "-5"])
+def test_a_cap_that_is_not_a_positive_number_is_refused(tope, capsys, registro_aislado):
+    assert correr("add", "raro", "--family", "other", "--model", "m", "--yes",
+                  "--stdin", "pack", "--max-inline-bytes", tope,
+                  "--command", sys.executable, "-c", "pass") == 1
+    assert "positive number" in capsys.readouterr().out
+    assert not registro_aislado.exists()
+
+
+def test_a_catalogued_recipe_brings_its_own_material(monkeypatch, capsys, registro_aislado):
+    """La capacidad de una receta sale del catalogo: declararla al registrar le
+    abriria al asistente la puerta para marcar agentico a un modelo de chat."""
+    monkeypatch.setattr(reviewers, "resolve_executable", lambda cmd: sys.executable)
+    assert correr("add", "ollama", "--model", "m", "--material", "agentic") == 1
+    assert "catalogued recipe brings its own" in capsys.readouterr().out
+    assert not registro_aislado.exists()
+
+
+def test_ollama_takes_the_cap_its_owner_sets(monkeypatch, capsys, registro_aislado):
+    monkeypatch.setattr(reviewers, "resolve_executable", lambda cmd: sys.executable)
+    assert correr("add", "ollama", "--model", "m", "--yes") == 0
+    assert "inline cap: NOT SET" in capsys.readouterr().out
+    assert correr("remove", "ollama") == 0
+    assert correr("add", "ollama", "--model", "m", "--max-inline-bytes", "12000", "--yes") == 0
+    entrada = json.loads(registro_aislado.read_text(encoding="utf-8"))["reviewers"][0]
+    assert entrada["max_inline_bytes"] == 12000
+    assert "material" not in entrada, "la de una receta sale del catalogo, no del registro"
+    assert "inline cap: 12000 bytes" in capsys.readouterr().out
+
+
+def test_every_catalogued_recipe_declares_how_it_gets_the_material():
+    assert {r["material"] for r in CATALOG.values()} <= {"agentic", "inline"}
+    assert CATALOG["codex"]["material"] == "agentic"
+    assert CATALOG["ollama"]["material"] == "inline" and CATALOG["ollama"]["inline_limit_required"]
+
+
 def test_a_cloud_reviewer_needs_confirmation_even_from_the_catalog(capsys, registro_aislado, monkeypatch):
     """Consentir el registro no es consentir que el código privado salga."""
     monkeypatch.setattr(reviewers, "resolve_executable", lambda cmd: sys.executable)
@@ -242,6 +305,60 @@ def test_a_local_reviewer_needs_no_egress_consent():
     assert has_consent({"id": "x", "egress": "local", "command": ["x"]}, "cualquiera")
 
 
+def test_ollama_is_not_taken_for_local(capsys, registro_aislado, monkeypatch):
+    """`ollama run <modelo>:cloud` y un OLLAMA_HOST remoto mandan el material
+    afuera, y el argv no los distingue del modelo servido aca (#120)."""
+    from disensor.reviewers import has_consent
+
+    monkeypatch.setattr(reviewers, "resolve_executable", lambda cmd: sys.executable)
+    assert correr("add", "ollama", "--model", "m") == 2
+    assert "may leave this machine" in capsys.readouterr().out
+    assert not registro_aislado.exists()
+
+    assert correr("add", "ollama", "--model", "m", "--yes") == 0
+    salida = capsys.readouterr().out
+    assert "EGRESS:     unknown" in salida and "Nothing will be sent yet" in salida
+    entrada = json.loads(registro_aislado.read_text(encoding="utf-8"))["reviewers"][0]
+    assert entrada["egress"] == "unknown"
+    assert not has_consent(entrada, "github.com/mio/privado")
+
+
+def test_an_ollama_entry_registered_as_local_asks_for_consent_too():
+    """El registro guardo `local` al registrarla: manda la receta de hoy."""
+    from disensor.reviewers import effective_egress, has_consent
+
+    vieja = {"id": "ollama", "family": "other", "model": "m", "source": "catalog",
+             "command": ["ollama", "run", "{model}"], "stdin": "pack", "executable": sys.executable,
+             "egress": "local", "provider": "local", "hardening": "unverified"}
+    assert effective_egress(vieja) == "unknown"
+    assert not has_consent(vieja, "github.com/mio/privado")
+    assert "EGRESS:     unknown" in describe(vieja)
+    assert "nothing leaves the machine" not in describe(vieja)
+
+
+def test_local_on_a_hand_registered_entry_is_its_owners_claim():
+    from disensor.reviewers import effective_egress, has_consent
+
+    a_mano = {"id": "ollama", "family": "other", "model": "m", "source": "assistant",
+              "command": ["ollama", "run", "m"], "egress": "local"}
+    assert effective_egress(a_mano) == "local"
+    assert has_consent(a_mano, "cualquiera")
+    assert effective_egress(dict(a_mano, egress="lan")) == "unknown"
+    assert not has_consent(dict(a_mano, egress="lan"), "cualquiera")
+
+
+def test_consenting_to_ollama_records_a_consent(capsys, registro_aislado, monkeypatch, tmp_path):
+    """Decia que corre local y que no habia nada que autorizar."""
+    monkeypatch.setattr(reviewers, "resolve_executable", lambda cmd: sys.executable)
+    assert correr("add", "ollama", "--model", "m", "--yes") == 0
+    capsys.readouterr()
+    monkeypatch.chdir(tmp_path)
+    assert correr("consent", "ollama") == 0
+    salida = capsys.readouterr().out
+    assert "runs locally" not in salida and "authorised" in salida
+    assert json.loads(registro_aislado.read_text(encoding="utf-8"))["consents"]
+
+
 def test_two_different_recipes_never_share_a_consent():
     """Aplanar el argv con espacios perdia los limites entre argumentos, asi que
     un consentimiento dado para una receta autorizaba otra distinta."""
@@ -298,8 +415,11 @@ def test_a_recipe_that_puts_the_model_in_the_command_demands_one():
     Ese es el defecto que llevo a cinco declaraciones afirmando un modelo que la
     cuenta ni siquiera puede correr.
     """
-    with pytest.raises(ReviewerError, match="needs --model"):
+    with pytest.raises(ReviewerError, match="needs --model") as error:
         build_entry("codex", "openai", None, CATALOG["codex"]["command"], from_catalog=True)
+    assert str(error.value).endswith("while the declaration claims another model"), (
+        "el mensaje empezaba en ingles y terminaba en castellano (#175)"
+    )
 
 
 def test_the_claude_recipe_does_not_load_what_the_machine_adds():

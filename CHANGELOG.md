@@ -11,6 +11,315 @@ sentence ends with a full stop, and the references to README sections became
 links. The versions that paragraph did not describe (0.9.1, 0.6.5, 0.6.2,
 0.3.0 and 0.1.0) have no entry, and there was no 0.8.0.
 
+## 0.19.0 (2026-12-23)
+
+This version adds a rule to residue/v0.5 and fixes eight bugs in the gate,
+`branch`, the report, `init` and the evidence plane. The rule is R16:
+`event.created_at` and `lead_acceptance.date` have to be an RFC 3339 date-time
+with its zone ([#233](https://github.com/NicolasRocchia/disensor/pull/233), [#155](https://github.com/NicolasRocchia/disensor/issues/155)). The schema always said `format: date-time`,
+which in JSON Schema 2020-12 is an annotation nothing checked, and `"ayer"`
+validated. The check is arithmetic over the digits, the same in Python and in
+the TypeScript port, without the optional package the format checker of
+`jsonschema` depends on: ASCII digits, the `T` between the date and the time, a
+mandatory zone (`Z` or `±hh:mm`), and a date, a time and an offset that exist.
+It admits a lowercase `t` and `z`, a fraction of any length and `-00:00`; it
+refuses a leap second and year 0000, which RFC 3339 admits, because the readers
+of the field cannot represent them. The report reads every date R16 admits:
+before, a lowercase `z` was left as an illegible date, and on Python 3.10 so
+was a fraction that did not have three or six digits. The v0.5 conformance
+suite goes from 79 to 96 vectors, and the evidence plane applies R16. In the
+gate ([#229](https://github.com/NicolasRocchia/disensor/pull/229)): a backslash in a file name gives the same verdict on every
+system, and on Windows rewriting evidence under such a name no longer passes as
+an ordinary change ([#203](https://github.com/NicolasRocchia/disensor/issues/203)); a declaration is a `.json` directly under the
+evidence directory, so a subdirectory is no longer history that has to be read
+([#204](https://github.com/NicolasRocchia/disensor/issues/204)); and that `.json` has to be a regular file: a symlink or a gitlink
+named like a declaration no longer blocks every later pull request, nor is it
+counted as evidence in the `branch` panel or in the report ([#232](https://github.com/NicolasRocchia/disensor/pull/232), [#231](https://github.com/NicolasRocchia/disensor/issues/231)).
+`branch` judges a merge by every declaration it adds, even when all its paths
+are exempt ([#205](https://github.com/NicolasRocchia/disensor/issues/205)), and reads the history of an exempt merge that adds no
+declarations, as the gate does ([#230](https://github.com/NicolasRocchia/disensor/issues/230)). `init --upgrade --claude-global`
+upgrades the section and the skill of `~/.claude` instead of those of the
+repository ([#202](https://github.com/NicolasRocchia/disensor/issues/202)). The report and the pull request comment decide alike what
+a link is ([#206](https://github.com/NicolasRocchia/disensor/issues/206)). The ingestion of the evidence plane refuses with 400 a body
+that is not strict UTF-8 or that carries a BOM, because what was stored did not
+reproduce the hash of the receipt ([#201](https://github.com/NicolasRocchia/disensor/issues/201)). The quick start of the README opens
+with what the agent does ([#224](https://github.com/NicolasRocchia/disensor/pull/224)). What changes for those who use it: R16 is
+the one rule that reaches declarations already written, because it entered
+residue/v0.5 after 0.18.0 had started emitting it. A v0.5 declaration whose
+date does not meet the rule stops validating under 0.19.0. `disensor new` has
+always written `created_at` in that format, so the real case is a
+`lead_acceptance.date` written by hand as a bare day: it takes a time and a
+zone, as in `2026-07-15T19:00:00-03:00`. Declarations v0.2 to v0.4 are not
+reached. A `.json` in a subdirectory of the evidence is no longer read as a
+declaration. The schema stays at residue/v0.5 and the round result at
+`disensor/round-result/v7`. The `prompt_hash` of the three prompts did not
+change, the pack of the round is built as in 0.18.0, and the runbook block
+`init` writes did not change.
+
+## 0.18.0 (2026-12-09)
+
+This version moves to residue/v0.5: the diff declaration of a pull request
+says what became of the commitments of the plan declared in the same pull
+request, and an `other` execution gap has to say which gap it is ([#218](https://github.com/NicolasRocchia/disensor/pull/218)).
+Reviewing the plan stays optional: a pull request that declares no plan writes
+no rows, its pack does not change, and nothing in the gate fails because of it.
+In a full-profile v0.5 plan, an `incorporated` finding is a commitment, unless
+the fix closed within the plan itself, declared with
+`fix_verification.type: closed_in_plan` and a `reference`; a plan can no longer
+declare a fix verified with `diff_gate` or `specific_test`, and a commitment
+needs a `description` (R14). `disensor round --gate diff` finds the plans the
+pull request adds and hands their commitments to the reviewer, as data, at the
+end of the pack. `new --round` preloads one row per commitment in
+`plan_followups`: `unanswered` with a `FILL_IN` if it reached the round,
+`not_delivered` if it did not, `changed_after_round` if its fingerprint
+changed; it also accepts a HEAD that moved after the round only by declarations
+of the pull request. Each row ends as `confirmed`, carried into a finding with
+`plan_origin`, or `unanswered` with a `commitment_unanswered` execution gap
+that requires human attention. G10 checks the rows against the pull request:
+every commitment needs a row with its current fingerprint in a diff
+declaration that witnesses the pull request, every row names a commitment of
+the pull request, and among witnesses the negative outcome wins; without a
+diff witness, the follow-up is noted as not evaluated. `branch` applies G10
+too, the report and the gate's comment list each commitment with its outcome,
+and `disensor pack` gains `--directory`. An `other` execution gap needs a
+description of at least 10 characters besides whitespace in the full profile,
+and a `description_hash` in the minimized one (R15, [#51](https://github.com/NicolasRocchia/disensor/issues/51)), and
+`gap_reason` gains `unobservable_before_release` ([#52](https://github.com/NicolasRocchia/disensor/issues/52)) and
+`reviewer_confinement` ([#53](https://github.com/NicolasRocchia/disensor/issues/53)). The evidence plane applies R14 and R15;
+G10 needs the git range and stays out of it. Outside the schema: `validate`
+and the gate warn when `metrics.extra_time_sec` is below the
+`reviewer_seconds` of the round, which the cycle contains ([#209](https://github.com/NicolasRocchia/disensor/pull/209)); `new
+--round` can be repeated, from the oldest result to the newest, and the
+declaration carries every round of the event in
+`extensions["dev.disensor.rounds"]` ([#212](https://github.com/NicolasRocchia/disensor/pull/212)); the gate reads the output of
+git as UTF-8 and the CLI writes UTF-8, so on Windows a path outside the local
+code page no longer leaves the gate without a verdict ([#207](https://github.com/NicolasRocchia/disensor/pull/207),
+[#199](https://github.com/NicolasRocchia/disensor/issues/199)); the report reads git in batches, from 124 to 25 seconds on a
+real pull request on Windows, and the Action no longer writes it, because
+nobody published it ([#210](https://github.com/NicolasRocchia/disensor/pull/210)); the ingestion of the evidence plane rejects
+with G8 an `event_id` that is not a canonical UUID ([#211](https://github.com/NicolasRocchia/disensor/pull/211), [#200](https://github.com/NicolasRocchia/disensor/issues/200));
+and the help of `validate` names the rules it applies ([#214](https://github.com/NicolasRocchia/disensor/pull/214)). The `test`
+extra adds `pytest-xdist` ([#208](https://github.com/NicolasRocchia/disensor/pull/208)). What changes for whoever uses it:
+`disensor new` emits residue/v0.5, which a gate older than 0.18.0 does not
+know, and a 0.18.0 gate rejects a new v0.4 declaration by G9, so the CLI and
+the pin of the gate move together, in the same pull request; `disensor init
+--upgrade` moves the pin. Historical v0.4 declarations keep validating under
+their own rules. The round result moves to `disensor/round-result/v7`, which
+an older `new --round` does not read; v4 to v6 are still read, and the
+commitments they could not carry are preloaded as `not_delivered`. On Windows,
+the redirected output of every subcommand goes from the local code page to
+UTF-8, and `run_git` no longer translates `\r\n` in the output of git. The
+`prompt_hash` of the three briefs did not change, and a round without
+commitments builds the same pack as in 0.17.0. The runbook block that `init`
+writes did not change.
+
+## 0.17.0 (2026-12-04)
+
+This version hardens the gate, the pack and the round, still on residue/v0.4
+([#194](https://github.com/NicolasRocchia/disensor/pull/194)). In the gate, a
+gitlink counts as a change even when the `.gitmodules` of the checkout says
+`ignore = all`, and the declared hash resolves as an object and never as a
+ref. The integration witness of G7 asks for a review that saw the tree being
+merged: a path that demands review and changed after the round takes the
+witness away even if it went back to its state at the base, and a declaration
+that the pull request added and later withdrew does not count, provided that at
+the reviewed commit it was a valid declaration named after its `event_id`.
+The git reads of the gate and of the round use no replace refs and no grafts.
+On a `pull_request` event, the base being judged is the current tip of the
+target branch, read from the GitHub API, and not the one in the event, which a
+re-run reuses as it was; the gate's comment is only updated if the pull request
+is still at the judged head, and a mention in free text of the comment notifies
+nobody. A declared absence that carries items shows them, in the comment and in
+the report. In the pack, if git shows as binary a file whose content is text,
+the diff travels inside the pack for every reviewer, built without the
+attributes of the repository; the pack lists every file that arrives as a
+binary marker, with the objects of both sides, and `new --round` adds an
+`execution_gap` with `FILL_IN` so that someone says whether they were read. The
+command of the agentic reviewer compares the two commits without recomputing
+the merge base, and each attempt of the reviewer runs from a new, private
+directory. The report is written next to its destination and replaces it,
+keeping its mode. The inputs of the Action reach the script through the
+environment. The workflow that `init` writes also runs on `edited`, so that
+the gate runs again when the base of the pull request changes, and carries
+`concurrency`; `init` and `init --upgrade` warn, without rewriting it, when an
+existing workflow does not run on `edited` or when the gate's job carries
+`if:`, `needs:` or `continue-on-error:`. The auto-gate of this repository moves
+to `.github/workflows/disensor.yml`. What changes for whoever uses it: on a
+`pull_request` event without an explicit `--base`, the gate needs
+`GITHUB_TOKEN` with `pull-requests: read` and `contents: read`, and without a
+token, or if the API does not answer, it exits with 6; the workflow that
+`init` writes already grants those permissions, but a workflow of your own
+that hands the Action an empty token, or one that cannot read pull requests,
+stops judging. A round whose range has text that git shows as binary needs git
+2.41 or later, and with an older one it refuses and names the files. The round
+result moves to `disensor/round-result/v6`, and `new --round` still reads v4
+and v5. Since the command the diff pack carries changed, the `pack_hash` of a
+diff round over the same range does not match the one from 0.16.0; the
+`prompt_hash` of the three briefs did not change. A pull request that, after
+the round, takes a path that demands review back to its state at the base now
+needs another round. A workflow that `init` wrote before this version does not
+gain `edited` or `concurrency`, because `init` does not rewrite a workflow that
+exists, and `disensor init --upgrade` warns about it. The runbook block that
+`init` writes did not change.
+
+## 0.16.0 (2026-11-18)
+
+This version closes the eleven bugs that a scan of the tool turned up on 9
+November, pins the two references 0.15.0 left moving, and puts a short path at
+the top of the README, still on residue/v0.4. In the gate, the integration
+witness of G7 looks only at the paths the scope policy demands a review for: a
+commit after the round that touches only an exempt path no longer costs another
+round, and one that touches a demanding path or a path of the non-relaxable
+floor still fails
+([#177](https://github.com/NicolasRocchia/disensor/issues/177)). A
+`merge_group` event exits with 6 and says that the merge queue is not
+supported, also when the workflow passes `--base` and `--head` by hand, and the
+README stops offering the queue
+([#176](https://github.com/NicolasRocchia/disensor/issues/176)). The notes of
+"Scope applied" in the pull request comment are escaped and capped
+([#185](https://github.com/NicolasRocchia/disensor/issues/185)). In the round,
+a plan or architecture round takes the criticality level from the configuration
+(the one at `--base` when it is given, otherwise the one at HEAD) instead of
+assuming B, so at Level A the chain is filtered before anything is spent; a
+configuration it cannot read stops the round, and the refusal of a dirty tree
+says why those rounds ask for a clean one
+([#181](https://github.com/NicolasRocchia/disensor/issues/181)). The
+degraded-mode warning names the reviewer of another family that was skipped
+([#182](https://github.com/NicolasRocchia/disensor/issues/182)). The note for
+the person who hands the brief over is no longer part of the brief: `disensor
+prompt` writes the brief to standard output and the note to standard error, and
+the note stops saying that R4 rejects a reviewer of the generator's family
+([#178](https://github.com/NicolasRocchia/disensor/issues/178)). The catalogued
+`ollama` declares `unknown` egress and asks for consent, because `ollama run
+<model>:cloud` and a remote `OLLAMA_HOST` send the material out and the runner
+cannot tell them from a model served on the machine; `local` on an entry
+registered by hand stays its owner's claim
+([#120](https://github.com/NicolasRocchia/disensor/issues/120)). The error of a
+recipe registered without `--model` comes out in English from end to end
+([#175](https://github.com/NicolasRocchia/disensor/issues/175)). The closing
+lines of `init` lead through the orchestrated round and leave the manual path
+as the alternative
+([#179](https://github.com/NicolasRocchia/disensor/issues/179)), and the
+workflow it writes pins `actions/checkout` to a commit, the same one this
+repository's workflows use
+([#169](https://github.com/NicolasRocchia/disensor/issues/169)). A file in
+another encoding, or a round result of another shape, gives an error instead of
+a traceback ([#180](https://github.com/NicolasRocchia/disensor/issues/180)). In
+the report, the release notes come from the corpus it read and the citations of
+issues carry their full address
+([#183](https://github.com/NicolasRocchia/disensor/issues/183)), and the link
+to a declaration clears the filter that was hiding it
+([#184](https://github.com/NicolasRocchia/disensor/issues/184)). The package
+that goes to PyPI is built from `requirements-release.txt`, a lock with the
+hash of every file, installed as wheels only and built with `--no-isolation` so
+that `build` uses the locked setuptools; this is the first release that job
+builds ([#170](https://github.com/NicolasRocchia/disensor/issues/170),
+[#189](https://github.com/NicolasRocchia/disensor/pull/189),
+[#190](https://github.com/NicolasRocchia/disensor/pull/190)). The README opens
+with one path that ends in `disensor report --open`, with the two commits and
+the consent the round needs, and the full list of commands moves down to a
+reference section ([#69](https://github.com/NicolasRocchia/disensor/issues/69),
+[#191](https://github.com/NicolasRocchia/disensor/pull/191)). The actions of
+this repository's workflows went up, and Dependabot groups its bumps by
+ecosystem ([#174](https://github.com/NicolasRocchia/disensor/pull/174)). What
+changes for whoever uses it: the `prompt_hash` of the three packaged briefs
+changes, to
+`sha256:fbee6a5f62e4039e1e2d57939de982f2f5ab8558ce020aed0873a608018c0079` for
+plan, `sha256:9f23efc3da8a86124c5e8926ca606099c4aecf9f6554ccb44bba5bd8a6c10e6e`
+for diff and
+`sha256:a4fa73d7eac6d753a3e438becd070907033d31628fc79058b7565948a12cadb1` for
+architecture, and a declaration already emitted keeps the hash of the brief its
+round used; a script that read `disensor prompt` with standard error merged
+into standard output now gets the note as well; an `ollama` entry already
+registered is skipped as `no_consent` until its owner runs `disensor reviewer
+consent ollama` in each repository; a repository whose required check runs on
+the merge queue sees the gate exit 6 on every `merge_group` event; and a
+workflow `init` wrote before this version keeps `actions/checkout@v4`, because
+`init` does not rewrite a workflow that exists. The runbook block that `init`
+writes did not change, so `disensor init --upgrade` brings nothing new.
+
+## 0.15.0 (2026-11-03)
+
+This version closes what an external team reported after twelve days of real
+use, plus what had been waiting on main since 0.14.0, still on residue/v0.4. A
+reviewer that cannot run git now receives the change it reviews: each recipe of
+the catalogue declares how it gets the material (`codex` is `agentic` and reads
+the range with git; `claude`, `gemini` and `ollama` are `inline`), an entry
+registered by hand is `inline` unless `reviewer add --material agentic` says
+otherwise, and an `inline` reviewer in a diff round receives the diff at the
+end of the package, written by `git diff-tree` with no dependence on the user's
+diff configuration (`core.quotepath` and `GIT_DIFF_OPTS` are fixed), escaped
+and announced when it is not UTF-8, with `material_hash` over the bytes git
+wrote. The diff goes whole or not at all: `reviewer add --max-inline-bytes N`
+caps any package with material inside (the diff, a plan, an architecture
+decision), `ollama` and every entry registered by hand have no default and get
+no such package until the owner sets one (`inline_limit_unset`), the limit of a
+recipe that passes the package as an argument is measured on the real command
+line before sending (32,767 UTF-16 units on Windows, 128 KiB per argument on
+Linux, `ARG_MAX` on POSIX), a `.cmd` or `.bat` launcher that would take the
+package as an argument on Windows is refused because `cmd.exe` cut it at its
+first line break, and a reviewer that does not fit is skipped and the chain
+moves on. The result of `round` becomes `disensor/round-result/v5`, where each
+attempt says how it received the material, and `new --round` still reads v4;
+`disensor pack --gate diff --inline` prints the same package
+([#152](https://github.com/NicolasRocchia/disensor/issues/152),
+[#159](https://github.com/NicolasRocchia/disensor/pull/159); recording the
+delivery in the declaration waits for v0.5 in
+[#160](https://github.com/NicolasRocchia/disensor/issues/160), and the context
+windows of the hosted recipes are
+[#158](https://github.com/NicolasRocchia/disensor/issues/158)). `reviewer
+consent` records how it was given (UTC date, disensor version, and whether
+standard input and output were a console, which on Windows also asks
+`GetConsoleMode` because a pipe to NUL answers `isatty()` with true), `round`
+prints that provenance each time it uses a consent and `new --round` carries it
+into the declaration; a consent given before this version shows as "provenance
+not recorded" ([#84](https://github.com/NicolasRocchia/disensor/issues/84)).
+`reviewer add --yes` no longer claims to cover the repository, `consent` and
+`round` resolve the repository the same way from a subdirectory,
+`--generator-model` is documented, `round` warns when a reviewer of the
+generator's family ran without it, and without it that reviewer is recorded as
+`same_model_fresh_context`, the least independence a round can claim; the
+`claude` and `gemini` recipes pass `--model {model}`, which they declared and
+never sent ([#79](https://github.com/NicolasRocchia/disensor/issues/79),
+[#151](https://github.com/NicolasRocchia/disensor/pull/151)). Pinning the
+Action by SHA now freezes what it installs too: the actions it uses are pinned
+by commit, and it installs from `requirements-action.txt`, a lock with the hash
+of every file, as wheels only and into a venv of its own, with disensor built
+by the locked setuptools, so nothing is resolved at run time
+([#154](https://github.com/NicolasRocchia/disensor/issues/154),
+[#161](https://github.com/NicolasRocchia/disensor/pull/161),
+[#168](https://github.com/NicolasRocchia/disensor/pull/168)). `disensor gate`
+exits with 6 when it could not decide (no range, a commit it cannot find, a
+shallow clone without the merge base, a policy on the target it cannot read, or
+a crash) and keeps 1 for a red verdict
+([#153](https://github.com/NicolasRocchia/disensor/issues/153),
+[#171](https://github.com/NicolasRocchia/disensor/pull/171)). The suite runs on
+Windows and macOS as well as Linux
+([#156](https://github.com/NicolasRocchia/disensor/issues/156)). The smoke of
+this release, as the test asks: on 2026-11-03, on Windows 11 with Python 3.14.2
+and the model gpt-5.6-sol, `tests/test_hardening.py` passed 29 tests with
+codex-cli 0.153.4 and 29 with codex-cli 0.162.1, the binary the rounds use; in
+both, with the canary `AGENTS.md` in the repository the recipe answered
+`NINGUNO` and its control quoted the canary, with the canary in the isolated
+home the recipe stopped as `context_unverified` before any inference and its
+control quoted the canary, and with the canary skill in `~/.agents/skills` the
+recipe answered `NINGUNA` and its control listed 41 skills, the canary among
+them. The recipe of `codex` did not change, so an entry registered with 0.14.0
+keeps working. What changes for whoever uses it: an entry for `claude` or
+`gemini` registered with an earlier version is left out of the chain as
+`stale_model_entry` and has to be registered again with `--model`; `ollama` and
+the entries registered by hand need `--max-inline-bytes` before they review a
+diff, a plan or an architecture decision; on Windows, `claude` and `gemini`
+installed through npm resolve to a `.cmd` and no longer receive the package,
+and `claude` by argument does not fit a diff of more than about 20 KB; the
+Action leaves disensor out of the job's Python, so a later step that called
+`disensor` or imported jsonschema relying on it no longer finds it, and CPython
+3.13 free-threaded, 3.10 on Windows ARM and PyPy 3.10 cannot run it; a CI that
+compares the exit code of `disensor gate` with 1 no longer sees red when the
+gate could not decide; and the runbook block that `init` writes moved to 0.15,
+so `disensor init --upgrade` brings it. Giving the consent again records its
+provenance.
+
 ## 0.14.0 (2026-10-15)
 
 This version is about what reaches the reviewer from the machine it runs on,

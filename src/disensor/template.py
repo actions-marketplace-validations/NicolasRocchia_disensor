@@ -15,6 +15,8 @@ import uuid
 
 from . import gitctx
 from pathlib import Path
+from .commitments import plan_commitments
+from .gate import GateFailure, _was_declaration, canonical_repo_path, classify_changes
 from .reviewers import CATALOG
 from .rules import CURRENT
 
@@ -92,11 +94,19 @@ def template(gate: str, level: str, profile: str, cwd: Path) -> dict:
 def main_new(args) -> int:
     directory = Path(args.directory)
     directory.mkdir(parents=True, exist_ok=True)
-    if getattr(args, "round", None):
+    origenes = getattr(args, "round", None) or []
+    if isinstance(origenes, str):
+        origenes = [origenes]
+    if origenes:
         try:
-            crudo = sys.stdin.read() if args.round == "-" else Path(args.round).read_text(encoding="utf-8")
-            a = from_round(json.loads(crudo), args.gate, args.level, args.profile, Path.cwd())
-        except (RoundMismatch, OSError, json.JSONDecodeError) as exc:
+            if origenes.count("-") > 1:
+                raise RoundMismatch("standard input carries one result, so only one --round can be -")
+            resultados = [_read_result(origen) for origen in origenes]
+            a = from_round(resultados[-1], args.gate, args.level, args.profile, Path.cwd(),
+                           directory=args.directory)
+            if len(resultados) > 1:
+                a["extensions"]["dev.disensor.rounds"] = event_rounds(resultados, args.profile, Path.cwd())
+        except (RoundMismatch, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             print(f"new: {exc}")
             return 1
     else:
@@ -106,6 +116,10 @@ def main_new(args) -> int:
     # .gitattributes la declaracion se versionaba asi (#82).
     path.write_bytes((json.dumps(a, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
     print(f"Template created: {path}")
+    pendientes = len(a.get("plan_followups", []))
+    if pendientes:
+        print(f"Preloaded {pendientes} commitment(s) of the plans of this pull request as unanswered: "
+              "mark each one confirmed, carry it to a finding with plan_origin, or say why it stays open.")
     print("Fill in the FILL_IN_ fields and the findings of the event; then: disensor validate", path)
     print("Note: the template does not validate until filled in. That is intentional.")
     return 0
@@ -115,7 +129,170 @@ class RoundMismatch(Exception):
     """The result does not describe what is in front of us right now."""
 
 
-def from_round(resultado: dict, gate: str, level: str, profile: str, cwd: Path) -> dict:
+def _read_result(origen: str) -> dict:
+    crudo = sys.stdin.read() if origen == "-" else Path(origen).read_text(encoding="utf-8")
+    resultado = json.loads(crudo)
+    if not isinstance(resultado, dict):
+        raise RoundMismatch(
+            "the result is not a JSON object: --round takes the file `disensor round` "
+            "wrote with --result, or its standard output"
+        )
+    return resultado
+
+
+def event_rounds(resultados: list[dict], profile: str, cwd: Path) -> dict:
+    """Every round of one event, oldest first, for `extensions["dev.disensor.rounds"]`.
+
+    The last result is the round the declaration is anchored to and went
+    through `from_round`. The earlier ones are not asked for their report on
+    disk: only its hash travels. Nothing reads this back: it is declared data,
+    like the rest of the extension space (#73).
+    """
+    ancla = resultados[-1]
+    total = len(resultados)
+    for n, previo in enumerate(resultados[:-1], start=1):
+        donde = f"round {n} of {total}"
+        _require_shape(previo)
+        version = previo.get("result_version")
+        if version not in READABLE_RESULTS:
+            raise RoundMismatch(f"{donde} declares {version!r} and this disensor reads {ROUND_RESULT_VERSION}")
+        if previo.get("declared", {}).get("reviewer_id") is None:
+            raise RoundMismatch(f"{donde} records no reviewer: it never got an answer, so there is no round to record")
+        if previo.get("gate") != ancla.get("gate"):
+            raise RoundMismatch(
+                f"{donde} was a {previo.get('gate')} gate and the last one a {ancla.get('gate')} gate: "
+                "the rounds of one event review the same thing"
+            )
+        uno, otro = previo.get("repository"), ancla.get("repository")
+        if uno and otro and not _same_repository(uno, otro):
+            raise RoundMismatch(f"{donde} was run in {uno} and the last one in {otro}")
+
+    vistos: set[tuple] = set()
+    for n, resultado in enumerate(resultados, start=1):
+        clave = (resultado.get("hashes", {}).get("pack_hash"), resultado.get("observed", {}).get("report_hash"))
+        if clave in vistos:
+            raise RoundMismatch(f"round {n} of {total} is a result already given: each --round is a different round")
+        vistos.add(clave)
+
+    # El orden de los flags es lo que se declara, asi que se contrasta con lo
+    # unico que git puede decir: cada ronda mira un commit que la siguiente
+    # tiene detras. Una ronda de plan no tiene commit y queda en el orden dado.
+    for n in range(1, total):
+        antes = resultados[n - 1].get("anchors", {}).get("head_oid")
+        despues = resultados[n].get("anchors", {}).get("head_oid")
+        if not antes or not despues:
+            continue
+        try:
+            en_orden = gitctx.is_ancestor(antes, despues, cwd)
+        except gitctx.GitError as exc:
+            raise RoundMismatch(f"round {n} of {total} cannot be placed in this repository: {exc}") from exc
+        if not en_orden:
+            raise RoundMismatch(
+                f"round {n} of {total} reviewed {antes[:9]}, which is not behind what round {n + 1} "
+                f"reviewed ({despues[:9]}). --round goes oldest first, and every round of one event "
+                "looks at the same branch further along"
+            )
+
+    entradas = [_round_entry(resultado, profile) for resultado in resultados]
+    out: dict = {"count": total}
+    segundos = [entrada.get("reviewer_seconds") for entrada in entradas]
+    if all(s is not None for s in segundos):
+        out["reviewer_seconds_total"] = sum(segundos)
+    out["results"] = entradas
+    return out
+
+
+def _moved_by_more_than_declarations(revisado: str, head: str, merge_base: str | None,
+                                     evidencia: str | None, cwd: Path) -> str | None:
+    if not merge_base or not evidencia:
+        return ""
+    try:
+        repo = gitctx.repo_root(cwd)
+        if not gitctx.is_ancestor(revisado, head, repo):
+            return ", and it does not descend from what was reviewed"
+        cambios = gitctx.changed_status(revisado, head, repo)
+    except gitctx.GitError:
+        return ""
+    prefijo = evidencia + "/"
+    for ruta in sorted(cambios):
+        relativa = ruta[len(prefijo):] if ruta.startswith(prefijo) else ""
+        de_la_evidencia = relativa and "/" not in relativa and relativa.endswith(".json")
+        if not (de_la_evidencia
+                and not gitctx.path_exists(merge_base, ruta, repo)
+                and all(not gitctx.path_exists(rev, ruta, repo) or _was_declaration(rev, ruta, repo)
+                        for rev in (revisado, head))):
+            return f" ({ruta} is not a declaration of this pull request)"
+    return None
+
+
+def _preloaded_followups(resultado: dict, head: str, directory: str,
+                         cwd: Path) -> tuple[list[dict], list[tuple[str, list[dict]]]]:
+    observado = resultado.get("observed", {})
+    try:
+        repo = gitctx.repo_root(cwd)
+        evidencia = observado.get("evidence_directory") or canonical_repo_path(directory, repo, "--directory")
+    except GateFailure:
+        return [], []
+    merge_base = resultado["anchors"]["merge_base_oid"]
+    try:
+        estado = gitctx.changed_status(merge_base, head, repo)
+        nuevas, _, _ = classify_changes(estado, evidencia, merge_base, head, repo)
+        compromisos, diagnosticos = plan_commitments(nuevas, head, repo)
+    except gitctx.GitError as exc:
+        raise RoundMismatch(f"the plans of this pull request could not be read at HEAD: {exc}") from exc
+    for d in diagnosticos:
+        print(f"new: {d.path}: {d.detail}; no commitment of it is preloaded")
+    entregados = {(c.get("plan_event"), c.get("finding")): c.get("commitment_hash")
+                  for c in observado.get("commitments", [])}
+    filas: list[dict] = []
+    por_causa: dict[str, list[dict]] = {causa: [] for causa in FILL_COMMITMENTS}
+    for c in compromisos:
+        entregado = entregados.get(c.pair)
+        if entregado == c.commitment_hash:
+            causa = "not_answered"
+        elif entregado is None:
+            causa = "not_delivered"
+        else:
+            causa = "changed_after_round"
+        filas.append({"plan_event": c.plan_event, "finding": c.finding,
+                      "commitment_hash": c.commitment_hash, "outcome": "unanswered", "cause": causa})
+        por_causa[causa].append({"plan_event": c.plan_event, "finding": c.finding})
+    return filas, [(causa, pares) for causa, pares in por_causa.items() if pares]
+
+
+def _after(d: dict, clave: str, nueva: str, valor) -> dict:
+    out = {}
+    for k, v in d.items():
+        out[k] = v
+        if k == clave:
+            out[nueva] = valor
+    return out
+
+
+def _round_entry(resultado: dict, profile: str) -> dict:
+    anclas = resultado.get("anchors", {})
+    observado = resultado.get("observed", {})
+    hashes = resultado.get("hashes", {})
+    entrada: dict = {"result_version": READABLE_RESULTS[resultado["result_version"]]}
+    # En el perfil minimizado un texto de la extension solo puede ser un
+    # sha256, y un OID de git no lo es: los commits van solo en el completo.
+    if profile != "minimized":
+        for clave, origen in (("base_oid", "merge_base_oid"), ("head_oid", "head_oid")):
+            if anclas.get(origen):
+                entrada[clave] = anclas[origen]
+    for clave, valor in (("pack_hash", hashes.get("pack_hash")), ("report_hash", observado.get("report_hash")),
+                         ("material_hash", hashes.get("material_hash"))):
+        if valor:
+            entrada[clave] = valor
+    segundos = _reviewer_seconds(resultado)
+    if segundos is not None:
+        entrada["reviewer_seconds"] = segundos
+    entrada["attempts"] = len(observado.get("attempts", []))
+    return entrada
+
+
+def from_round(resultado: dict, gate: str, level: str, profile: str, cwd: Path,
+               directory: str = ".residue") -> dict:
     """Build the template from what the runner observed, anchored to that round.
 
     The template resolves HEAD and the merge base when it is created, and that
@@ -123,10 +300,12 @@ def from_round(resultado: dict, gate: str, level: str, profile: str, cwd: Path) 
     finding got fixed, HEAD moved to B, and a declaration built afterwards would
     say B was reviewed. The gate would catch it later by staleness, but by then
     the record already claimed something that did not happen. The anchors come
-    from the result, literally, and a moved HEAD is refused here.
+    from the result, literally, and a HEAD moved by anything but declarations of
+    the pull request is refused here.
     """
+    _require_shape(resultado)
     version = resultado.get("result_version")
-    if version != ROUND_RESULT_VERSION:
+    if version not in READABLE_RESULTS:
         if version == "disensor/round-result/v1":
             # Con nombre, porque es el caso que va a pasar: un resultado guardado
             # antes del cambio. Su pack_hash llevaba la ruta local del worktree,
@@ -196,11 +375,15 @@ def from_round(resultado: dict, gate: str, level: str, profile: str, cwd: Path) 
 
     head_actual = _git(["rev-parse", "HEAD"], cwd)
     if anclas.get("head_oid") and head_actual and anclas["head_oid"] != head_actual:
-        raise RoundMismatch(
-            f"the round reviewed {anclas['head_oid'][:9]} and HEAD is now {head_actual[:9]}. "
-            "Whatever moved it was not reviewed: run the round again over what is going to be "
-            "merged. The rule is the freshness of the material, not the verdict of the report"
-        )
+        ajeno = _moved_by_more_than_declarations(
+            anclas["head_oid"], head_actual, anclas.get("merge_base_oid"),
+            observado.get("evidence_directory"), cwd)
+        if ajeno is not None:
+            raise RoundMismatch(
+                f"the round reviewed {anclas['head_oid'][:9]} and HEAD is now {head_actual[:9]}. "
+                f"Whatever moved it was not reviewed{ajeno}: run the round again over what is going "
+                "to be merged. The rule is the freshness of the material, not the verdict of the report"
+            )
 
     informe = observado.get("report_path")
     if informe and observado.get("report_hash"):
@@ -283,8 +466,37 @@ def from_round(resultado: dict, gate: str, level: str, profile: str, cwd: Path) 
             "requires_human_attention": True,
             "description": FILL_HARDENING_EVIDENCE if degradado else FILL_HARDENING,
         })
+    binarios = (resultado.get("observed") or {}).get("binary_files") or []
+    if binarios:
+        nombres = [b.get("new_path") or b.get("old_path") or "?" for b in binarios]
+        mostrados = ", ".join(nombres[:5]) + (f" and {len(nombres) - 5} more" if len(nombres) > 5 else "")
+        plantilla = FILL_BINARIES_MINIMIZED if profile == "minimized" else FILL_BINARIES
+        items.append({
+            "id": f"r{len(items) + 1}",
+            "class": "execution_gap",
+            "gap_reason": "other",
+            "requires_human_attention": True,
+            "description": plantilla.format(n=len(binarios), files=mostrados),
+        })
+    filas = []
+    if gate == "diff" and head_actual and anclas.get("merge_base_oid"):
+        filas, pendientes = _preloaded_followups(resultado, head_actual, directory, cwd)
+        for causa, pares in pendientes:
+            item = {
+                "id": f"r{len(items) + 1}",
+                "class": "execution_gap",
+                "gap_reason": "commitment_unanswered",
+                "requires_human_attention": True,
+                "plan_origin": pares,
+            }
+            texto = FILL_COMMITMENTS[causa] if profile != "minimized" else FILL_COMMITMENTS_MINIMIZED.get(causa)
+            if texto:
+                item["description"] = texto
+            items.append(item)
     if items:
         a["residue"] = {"items": items}
+    if filas:
+        a = _after(a, "residue", "plan_followups", filas)
 
     # Solo lo que un tercero puede contrastar: los hashes. `tree_unchanged` era
     # un literal (si el arbol cambia no hay resultado) y ya viaja como
@@ -301,7 +513,7 @@ def from_round(resultado: dict, gate: str, level: str, profile: str, cwd: Path) 
     # contrasta nadie, pero el runner los midio, y sin ellos el costo de la
     # ronda no tenia ningun numero en ningun lado.
     ronda = {
-        "result_version": ROUND_RESULT_ORDINAL,
+        "result_version": READABLE_RESULTS[resultado["result_version"]],
         "pack_hash": hashes.get("pack_hash"),
         "report_hash": observado.get("report_hash"),
     }
@@ -330,6 +542,59 @@ def from_round(resultado: dict, gate: str, level: str, profile: str, cwd: Path) 
     return a
 
 
+def _require_shape(resultado: dict) -> None:
+    """Refuse a result whose parts are not what `disensor round` writes.
+
+    Everything below reads the result as nested objects holding text. A file
+    that was edited by hand, cut short or produced by something else can be
+    well-formed JSON and still put a list where an object goes.
+    """
+
+    def malformed(what: str) -> RoundMismatch:
+        return RoundMismatch(
+            f"the result is malformed: {what}. --round takes what `disensor round` wrote, "
+            "as it wrote it"
+        )
+
+    def an_object(parent: dict, key: str, name: str) -> dict:
+        value = parent.get(key, {})
+        if not isinstance(value, dict):
+            raise malformed(f"`{name}` is not an object")
+        return value
+
+    def texts(parent: dict, keys: tuple, prefix: str) -> None:
+        for key in keys:
+            if parent.get(key) is not None and not isinstance(parent[key], str):
+                raise malformed(f"`{prefix}{key}` is not text")
+
+    texts(resultado, ("result_version", "gate", "repository"), "")
+    texts(an_object(resultado, "anchors", "anchors"), ("head_oid", "merge_base_oid"), "anchors.")
+    texts(an_object(resultado, "hashes", "hashes"), ("prompt_hash", "pack_hash", "material_hash"), "hashes.")
+
+    observed = an_object(resultado, "observed", "observed")
+    texts(observed, ("report_path", "report_hash"), "observed.")
+    attempts = observed.get("attempts", [])
+    if not isinstance(attempts, list) or not all(isinstance(i, dict) for i in attempts):
+        raise malformed("`observed.attempts` is not a list of objects")
+    texts(observed, ("evidence_directory",), "observed.")
+    for key, fields in (("commitments", ("plan_event", "finding", "commitment_hash")),
+                        ("commitment_diagnostics", ("path", "reason", "detail"))):
+        listed = observed.get(key, [])
+        if not isinstance(listed, list) or not all(isinstance(i, dict) for i in listed):
+            raise malformed(f"`observed.{key}` is not a list of objects")
+        for entry in listed:
+            texts(entry, fields, f"observed.{key}[].")
+
+    declared = an_object(resultado, "declared", "declared")
+    texts(declared, ("reviewer_id", "family", "model", "independence", "hardening"), "declared.")
+    if declared.get("generator") is not None:
+        texts(an_object(declared, "generator", "declared.generator"), ("family", "model"), "declared.generator.")
+    if declared.get("reviewer_id") is not None:
+        for key in ("family", "independence"):
+            if declared.get(key) is None:
+                raise malformed(f"`declared.{key}` is missing")
+
+
 FILL_CORRELATION = (
     "FILL_IN: the reviewer did not come from another model family, so the errors it shares "
     "with the generator were not covered by this round. Say which ones you consider open."
@@ -337,6 +602,18 @@ FILL_CORRELATION = (
 FILL_HARDENING = (
     "FILL_IN: the adapter's hardening is not verified, so the material under review could "
     "have addressed the reviewer before the brief did. Say what you did about it."
+)
+FILL_BINARIES = (
+    "FILL_IN: {n} file(s) reached the reviewer as a binary marker, so their content was not in "
+    "its diff: {files}. Say whether the reviewer read both sides from the checkout, and delete "
+    "this item if it did."
+)
+FILL_BINARIES_MINIMIZED = (
+    "FILL_IN: {n} file(s) reached the reviewer as a binary marker, so their content was not in "
+    "its diff; the round result names them under observed.binary_files. Delete this item if "
+    "the reviewer read both sides from the checkout. Otherwise write which files went unread "
+    "where your team keeps that record, put its sha256 in description_hash (disensor hash "
+    "<file>), and delete this description, which the minimized profile does not admit."
 )
 FILL_HARDENING_EVIDENCE = (
     "FILL_IN: the round declared verified hardening, but its result carries no evidence that "
@@ -346,8 +623,41 @@ FILL_HARDENING_EVIDENCE = (
     "(global AGENTS.md, user skills) may have reached the reviewer before the brief did. "
     "Say what you did about it."
 )
-ROUND_RESULT_VERSION = "disensor/round-result/v4"
-ROUND_RESULT_ORDINAL = 4
+FILL_COMMITMENTS = {
+    "not_answered": (
+        "FILL_IN: the diff round received these commitments of a plan of this pull request. "
+        "For each one, set its row in plan_followups to confirmed if the change carries it out, "
+        "or to finding if the report says it falls short, and take its pair out of this item; "
+        "delete the item when it is empty. A commitment that stays here needs the reason "
+        "nobody can tell whether the change carries it out."
+    ),
+    "not_delivered": (
+        "The diff round did not receive these commitments: the plan that carries them reached the "
+        "pull request after the round, or the round could not read it. Nobody checked them "
+        "against the change."
+    ),
+    "changed_after_round": (
+        "These commitments changed after the diff round received them: what the round checked is "
+        "not what the plan commits to now, and nobody checked the current text against the change."
+    ),
+}
+FILL_COMMITMENTS_MINIMIZED = {
+    "not_answered": (
+        "FILL_IN: the diff round received these commitments. Set each row in plan_followups to "
+        "confirmed or finding and take its pair out of this item, deleting the item when it is "
+        "empty; then delete this description, which the minimized profile does not admit."
+    ),
+}
+ROUND_RESULT_VERSION = "disensor/round-result/v7"
+ROUND_RESULT_ORDINAL = 7
+# Un v4, un v5 y un v6 se siguen leyendo: la declaracion lleva su ordinal, y con
+# el su `pack_hash` se recomputa con la forma de esa version, no con la de esta.
+READABLE_RESULTS = {
+    "disensor/round-result/v4": 4,
+    "disensor/round-result/v5": 5,
+    "disensor/round-result/v6": 6,
+    ROUND_RESULT_VERSION: ROUND_RESULT_ORDINAL,
+}
 
 
 def _effective_hardening(resultado: dict) -> str | None:

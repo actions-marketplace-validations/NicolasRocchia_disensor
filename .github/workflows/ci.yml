@@ -1,36 +1,47 @@
 name: ci
 on:
   push:
+    branches: [main]
   pull_request:
 jobs:
   tests:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         # pyproject declara requires-python >=3.10, así que se prueban los
         # extremos de lo que se promete soportar y no solo el del que desarrolla.
+        os: [ubuntu-latest]
         python-version: ['3.10', '3.12']
+        include:
+          - os: windows-latest
+            python-version: '3.12'
+          - os: macos-latest
+            python-version: '3.12'
     steps:
-      - uses: actions/checkout@v4
+      # Git for Windows trae core.autocrlf=true: el checkout dejaría los schemas
+      # en CRLF y dejarían de coincidir con su hash en spec/frozen.sha256.
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           # Historia completa: la suite verifica que el SHA pineado del
           # auto-gate sea un objeto commit, y en un clon superficial ese
           # ancestro de main directamente no existe en el object store.
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install -e ".[test]"
-      - run: pytest -q
+      - run: pytest -q -n auto
   conformidad-ts:
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: plano-evidencia
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
           node-version: '22'
       - run: npm ci
@@ -38,22 +49,75 @@ jobs:
       - run: npm test
       - run: npm run typecheck
 
-  # Este repositorio se aplica su propio gate, con la version publicada y no con
-  # el codigo del PR: el juez no puede venir del arbol que se esta juzgando. Solo
-  # en pull_request, porque sin rango el gate falla cerrado y en push no hay.
-  #
-  # Pineado por SHA y no por tag, que es lo que el README exige como requisito de
-  # despliegue: un tag se puede mover, asi que no es raiz de confianza para el
-  # codigo que decide si un merge se permite. Predicar una cosa y hacer otra en
-  # el propio repositorio es peor que no predicarla.
-  residuo:
+  # La Action del arbol del PR, instalada desde su lock en los tres sistemas y
+  # en los dos extremos de Python que el lock cubre. Su token solo lee, asi que
+  # no comenta, y su veredicto no vale: lo computa el codigo que se esta
+  # juzgando. El que vale es el de residuo.
+  accion:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
-      pull-requests: write
+      pull-requests: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ['3.10', '3.14']
     steps:
-      - uses: actions/checkout@v4
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
-      - uses: NicolasRocchia/disensor@d518e12b262605ecca8d637e9dd07749b20a1281  # v0.14.0
+      # Mientras el gate fijado en disensor.yml emita una version del esquema
+      # anterior a la de este arbol, no hay declaracion que satisfaga a los
+      # dos: residuo exige la del pin y el gate de este arbol la rechaza por
+      # G9. La ventana dura desde el PR que cambia CURRENT hasta el que sube el
+      # pin. Solo ahi la Action puede fallar, y el ultimo paso comprueba que el
+      # rechazo sea solo ese; fuera de la ventana, ese paso falla si la Action
+      # fallo.
+      - id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          current='s/^CURRENT = "\(residue\/v[0-9][0-9.]*\)"$/\1/p'
+          pin=$(sed -n 's/^ *- uses: NicolasRocchia\/disensor@\([0-9a-f]\{40\}\) .*$/\1/p' .github/workflows/disensor.yml)
+          if [ -z "$pin" ]; then
+            echo "::error::disensor.yml no fija NicolasRocchia/disensor por SHA"
+            exit 1
+          fi
+          from=$(git show "$pin:src/disensor/rules.py" | sed -n "$current")
+          to=$(sed -n "$current" src/disensor/rules.py)
+          if [ -z "$from" ] || [ -z "$to" ]; then
+            echo "::error::sin CURRENT legible (pin '$pin': '$from', este arbol: '$to')"
+            exit 1
+          fi
+          echo "from=$from" >> "$GITHUB_OUTPUT"
+          echo "to=$to" >> "$GITHUB_OUTPUT"
+      # Fijo y no una expresion: con continue-on-error sobre steps.* este paso
+      # fallo sin seguir en los seis jobs del PR #218.
+      - id: gate
+        uses: ./
+        continue-on-error: true
+        with:
+          python-version: ${{ matrix.python-version }}
+      - if: ${{ !cancelled() && steps.version.outcome == 'success' }}
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DISENSOR_PYTHON: ${{ runner.temp }}/disensor-venv/${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }}
+          FROM: ${{ steps.version.outputs.from }}
+          TO: ${{ steps.version.outputs.to }}
+          OUTCOME: ${{ steps.gate.outcome }}
+          OUTPUT: ${{ runner.temp }}/gate-transicion.txt
+        run: |
+          echo "schema: $FROM -> $TO; la Action: $OUTCOME"
+          code=0
+          if [ "$FROM" != "$TO" ]; then
+            set +e
+            "$DISENSOR_PYTHON" -I -m disensor gate --no-comment --no-report > "$OUTPUT"
+            code=$?
+            set -e
+          fi
+          python -I .github/scripts/transicion-de-version.py "$FROM" "$TO" "$OUTCOME" "$OUTPUT" "$code"

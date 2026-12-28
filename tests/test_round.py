@@ -53,6 +53,10 @@ def entrada(nombre: str, familia: str, command: list[str], **extra) -> dict:
         "executable": command[0],
         "hardening": "unverified",
     }
+    if extra.get("source") != "catalog":
+        # Un revisor de mentira no lee nada: agentico y con un tope holgado,
+        # para que lo que no es de #152 siga probando lo suyo.
+        base.update(material="agentic", max_inline_bytes=10**9)
     base.update(extra)
     return base
 
@@ -390,8 +394,10 @@ def test_a_full_round_leaves_the_tree_clean_and_anchors_the_result(
 
     # El resultado lleva la forma vigente del paquete y dice con que version
     # de disensor se armo.
-    assert r["result_version"] == "disensor/round-result/v4"
+    assert r["result_version"] == "disensor/round-result/v7"
     assert r["disensor_version"] == __version__
+    assert r["observed"]["evidence_directory"] == ".residue"
+    assert r["observed"]["commitments"] == [] and r["observed"]["commitment_diagnostics"] == []
     assert r["repository"] == gitctx.normalize_repository("https://github.com/mio/repo.git")
     # Y su pack_hash se recomputa desde el propio resultado: sin la ruta local
     # del worktree, sin la rama y sin la ruta temporal del informe (#73).
@@ -541,6 +547,22 @@ def test_a_consent_without_provenance_runs_and_says_so(repo: Path, monkeypatch, 
     assert intento["consent"] == {"recorded": False}
 
 
+def test_an_ollama_entry_registered_as_local_is_skipped_without_consent(
+    repo: Path, monkeypatch, tmp_path, capsys,
+):
+    """Una entrada anterior a #120 guardo `egress: local` y pasaba sin consentimiento."""
+    (repo / "b.py").write_text("y = 2" + chr(10), encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "cambio")
+    vieja = dict(entrada_catalogada("ollama"), egress="local", provider="local", model="m",
+                 max_inline_bytes=10**9)
+    assert correr(repo, {"reviewers": [vieja]}, monkeypatch, tmp_path) == CHAIN_EXHAUSTED
+    [intento] = json.loads((tmp_path / "resultado.json").read_text(encoding="utf-8"))["observed"]["attempts"]
+    assert intento["outcome"] == "no_consent"
+    assert "to Ollama was not authorised" in intento["detail"]
+    assert "disensor reviewer consent ollama" in intento["detail"]
+
+
 def test_a_local_reviewers_attempt_carries_no_consent(repo: Path, monkeypatch, tmp_path, capsys):
     (repo / "b.py").write_text("y = 2\n", encoding="utf-8")
     git(repo, "add", "-A")
@@ -579,7 +601,7 @@ def test_a_consent_given_from_a_subdirectory_serves_the_round_from_the_root(
 
     comando = revisor_falso(tmp_path, "nube", ESCRIBE_Y_SALE_BIEN)
     assert cli("reviewer", "add", "nube", "--family", "openai", "--model", "m", "--egress", "cloud",
-               "--stdin", "pack", "--yes", "--command", *comando) == 0
+               "--stdin", "pack", "--material", "agentic", "--yes", "--command", *comando) == 0
     monkeypatch.chdir(repo / "sub")
     assert cli("reviewer", "consent", "nube") == 0
     capsys.readouterr()
@@ -717,6 +739,84 @@ sys.exit(0)
     assert r["hashes"]["pack_hash"] == canonical_pack_hash(
         "plan", repository=r["repository"], material_text=material,
     )
+
+
+def correr_plan(repo: Path, registro: dict, monkeypatch, tmp_path: Path, *extra: str) -> int:
+    from disensor.cli import build_parser
+
+    material = tmp_path / "plan.md"
+    material.write_text("# un plan" + chr(10), encoding="utf-8")
+    monkeypatch.setattr(ronda, "load_registry", lambda: registro)
+    args = build_parser().parse_args([
+        "round", "--gate", "plan", "--generator-family", "anthropic",
+        "--material", str(material), "--repository", str(repo),
+        "--report", str(tmp_path / "informe-plan.md"), "--result", str(tmp_path / "r.json"),
+        *extra,
+    ])
+    monkeypatch.chdir(repo)
+    return args.func(args)
+
+
+def commit(repo: Path, mensaje: str) -> None:
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", mensaje)
+
+
+def test_a_plan_round_on_a_dirty_tree_says_why_in_its_own_words(repo: Path, monkeypatch, tmp_path, capsys):
+    """El mensaje hablaba de la ronda de diff y de commits ya hechos (#181)."""
+    (repo / "a.py").write_text("x = 2" + chr(10), encoding="utf-8")
+    registro = {"reviewers": [
+        dict(entrada("local", "openai", revisor_falso(tmp_path, "local", ESCRIBE_Y_SALE_BIEN)), egress="local")
+    ]}
+    assert correr_plan(repo, registro, monkeypatch, tmp_path) == ronda.ERROR
+    err = capsys.readouterr().err
+    assert "A plan round checks that the reviewer wrote nothing" in err
+    assert "diff round" not in err
+    assert not (tmp_path / "informe-plan.md").exists(), "el revisor no llego a correr"
+
+
+def test_a_plan_round_takes_level_a_from_the_configuration(repo: Path, monkeypatch, tmp_path, capsys):
+    """Corria como nivel B y la declaracion de nivel A la rechazaba despues de pagar (#181)."""
+    (repo / "disensor.config.json").write_text('{"criticality_level": "A"}', encoding="utf-8")
+    commit(repo, "nivel A")
+    registro = {"reviewers": [
+        dict(entrada("local", "openai", revisor_falso(tmp_path, "local", ESCRIBE_Y_SALE_BIEN)), egress="local")
+    ]}
+    assert correr_plan(repo, registro, monkeypatch, tmp_path) == CHAIN_EXHAUSTED
+    assert "Level A demands" in capsys.readouterr().err
+    assert not (tmp_path / "informe-plan.md").exists()
+
+
+def test_a_plan_round_with_a_base_takes_the_level_from_that_commit(repo: Path, monkeypatch, tmp_path, capsys):
+    git(repo, "checkout", "-q", "main")
+    (repo / "disensor.config.json").write_text('{"criticality_level": "A"}', encoding="utf-8")
+    commit(repo, "nivel A en el destino")
+    git(repo, "checkout", "-q", "trabajo")
+    registro = {"reviewers": [
+        dict(entrada("local", "openai", revisor_falso(tmp_path, "local", ESCRIBE_Y_SALE_BIEN)), egress="local")
+    ]}
+    assert correr_plan(repo, registro, monkeypatch, tmp_path, "--base", "main") == CHAIN_EXHAUSTED
+    assert "Level A demands" in capsys.readouterr().err
+
+
+def test_a_plan_round_at_level_b_still_runs(repo: Path, monkeypatch, tmp_path, capsys):
+    registro = {"reviewers": [
+        dict(entrada("local", "openai", revisor_falso(tmp_path, "local", ESCRIBE_Y_SALE_BIEN)), egress="local")
+    ]}
+    assert correr_plan(repo, registro, monkeypatch, tmp_path) == OK
+
+
+def test_a_plan_round_does_not_guess_the_level_of_a_broken_configuration(
+    repo: Path, monkeypatch, tmp_path, capsys,
+):
+    (repo / "disensor.config.json").write_text("{not json", encoding="utf-8")
+    commit(repo, "config rota")
+    registro = {"reviewers": [
+        dict(entrada("local", "openai", revisor_falso(tmp_path, "local", ESCRIBE_Y_SALE_BIEN)), egress="local")
+    ]}
+    assert correr_plan(repo, registro, monkeypatch, tmp_path) == ronda.ERROR
+    assert "cannot read the criticality level" in capsys.readouterr().err
+    assert not (tmp_path / "informe-plan.md").exists()
 
 
 def test_an_existing_report_destination_is_not_overwritten(repo: Path, monkeypatch, tmp_path, capsys):
@@ -985,6 +1085,30 @@ def test_a_diff_round_refuses_a_material_document(repo: Path, monkeypatch, tmp_p
     assert correr(repo, registro, monkeypatch, tmp_path, material=str(material)) == ronda.ERROR
     assert "material" in capsys.readouterr().err
     assert not (tmp_path / "resultado.json").exists()
+
+
+@pytest.mark.parametrize("contenido", [None, "# un plan\n".encode("utf-16")], ids=["ausente", "utf-16"])
+def test_a_material_that_cannot_be_read_is_not_a_traceback(repo: Path, monkeypatch, tmp_path, capsys, contenido):
+    """`pack` atrapaba el error de lectura del material y `round` no (#180)."""
+    from disensor.cli import build_parser
+
+    material = tmp_path / "plan.md"
+    if contenido is not None:
+        material.write_bytes(contenido)
+    registro = {"reviewers": [dict(
+        entrada("falso", "openai", revisor_falso(tmp_path, "falso", ESCRIBE_Y_SALE_BIEN)),
+        egress="local",
+    )]}
+    monkeypatch.setattr(ronda, "load_registry", lambda: registro)
+    args = build_parser().parse_args([
+        "round", "--gate", "plan", "--generator-family", "anthropic",
+        "--material", str(material), "--repository", str(repo),
+        "--report", str(tmp_path / "informe.md"), "--result", str(tmp_path / "resultado.json"),
+    ])
+    monkeypatch.chdir(repo)
+    assert args.func(args) == ronda.ERROR
+    assert "cannot read the material" in capsys.readouterr().err
+    assert not (tmp_path / "informe.md").exists(), "ningun revisor corre sin el material"
 
 
 # --- Los destinos, antes de correr a nadie (#80) --------------------------------
@@ -1286,8 +1410,11 @@ sys.exit(0)
     git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "cambio")
     argv = revisor_falso(tmp_path, "eco", ECO)
     receta = {"family": "openai", "model": "eco", "command": argv, "stdin": "pack",
-              "hardening": "verified", "egress": "local", "provider": "test"}
+              "material": "agentic", "hardening": "verified", "egress": "local", "provider": "test"}
+    from disensor import reviewers
+
     monkeypatch.setattr(ronda, "CATALOG", {"eco": receta})
+    monkeypatch.setattr(reviewers, "CATALOG", {"eco": receta})
     ganada = entrada("eco", "openai", argv, source="catalog", stdin="pack", egress="local",
                      executable_hash=executable_fingerprint(sys.executable))
 
@@ -1299,7 +1426,7 @@ sys.exit(0)
     # Mismo argv, mismo binario, pero armada por el asistente: no la gano.
     dos = tmp_path / "dos"
     dos.mkdir()
-    copiada = dict(ganada, source="assistant")
+    copiada = dict(ganada, source="assistant", material="agentic")
     assert correr(repo, {"reviewers": [copiada]}, monkeypatch, dos) == OK
     assert INSTRUCTIONS_NOT_LOADED not in (dos / "informe.md").read_text(encoding="utf-8")
 
@@ -1507,3 +1634,354 @@ def test_an_entry_without_the_policy_of_its_recipe_has_not_earned_the_hardening(
     lanzador = dict(base, executable="C:/npm/codex.CMD")
     assert effective_hardening(lanzador) == "unverified", "el hash de un lanzador no cubre lo que corre"
     assert codex_home.LAUNCHER_SUFFIXES >= {".cmd", ".bat", ".ps1", ".js", ".sh"}
+
+
+# --- El material de un revisor que no puede correr git (#152) ------------------
+
+ECO_PAQUETE = """import sys
+from pathlib import Path
+Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())
+"""
+
+NO_DEBE_CORRER = """import sys
+from pathlib import Path
+Path(sys.argv[2]).write_text("corrio", encoding="utf-8")
+Path(sys.argv[1]).write_text("informe", encoding="utf-8")
+"""
+
+
+def con_cambio(repo: Path) -> None:
+    (repo / "b.py").write_text("y = 'cambio revisado'" + chr(10), encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "cambio")
+
+
+def entrada_de_chat(tmp_path: Path, nombre: str, cuerpo: str, **extra) -> dict:
+    """Un revisor de chat registrado a mano: recibe el paquete por stdin y nada mas."""
+    return entrada(
+        nombre, "openai", revisor_falso(tmp_path, nombre, cuerpo), stdin="pack",
+        egress="local", **{"material": "inline", "max_inline_bytes": 10**6, **extra},
+    )
+
+
+def test_an_inline_reviewer_gets_the_diff_inside_its_package(repo: Path, monkeypatch, tmp_path):
+    """El caso del issue: un revisor que no puede correr `git diff` ya no recibe
+    un paquete que solo nombra el rango. Recibe el diff, y el resultado dice que
+    viajo adentro y con que hash."""
+    from disensor import gitctx
+    from disensor.pack import material_hash
+
+    con_cambio(repo)
+    chat = entrada_de_chat(tmp_path, "chat", ECO_PAQUETE)
+    assert correr(repo, {"reviewers": [chat]}, monkeypatch, tmp_path) == OK
+
+    paquete = (tmp_path / "informe.md").read_text(encoding="utf-8")
+    assert "## The diff under review" in paquete
+    assert "+y = 'cambio revisado'" in paquete
+    assert "Read it from git yourself" not in paquete
+    r = json.loads((tmp_path / "resultado.json").read_text(encoding="utf-8"))
+    assert r["observed"]["attempts"][-1]["material"] == "inline"
+    base, head = r["anchors"]["merge_base_oid"], r["anchors"]["head_oid"]
+    assert r["hashes"]["material_hash"] == material_hash(gitctx.diff_bytes(base, head, repo))
+
+
+def test_an_agentic_reviewer_gets_the_range_as_before(repo: Path, monkeypatch, tmp_path):
+    con_cambio(repo)
+    agente = entrada_de_chat(tmp_path, "agente", ECO_PAQUETE, material="agentic")
+    assert correr(repo, {"reviewers": [agente]}, monkeypatch, tmp_path) == OK
+
+    paquete = (tmp_path / "informe.md").read_text(encoding="utf-8")
+    assert "Read it from git yourself" in paquete
+    assert "## The diff under review" not in paquete
+    r = json.loads((tmp_path / "resultado.json").read_text(encoding="utf-8"))
+    assert r["observed"]["attempts"][-1]["material"] == "reference"
+    assert "material_hash" not in r["hashes"]
+
+
+def test_an_inline_reviewer_over_its_cap_sends_nothing_and_the_chain_moves_on(
+    repo: Path, monkeypatch, tmp_path,
+):
+    con_cambio(repo)
+    marca = tmp_path / "corrio.txt"
+    chico = entrada_de_chat(tmp_path, "chico", NO_DEBE_CORRER, max_inline_bytes=100)
+    chico["command"] = [*chico["command"], str(marca)]
+    agente = entrada_de_chat(tmp_path, "agente", ECO_PAQUETE, material="agentic")
+    assert correr(repo, {"reviewers": [chico, agente]}, monkeypatch, tmp_path) == OK
+
+    assert not marca.exists(), "el revisor con el tope chico corrio igual"
+    r = json.loads((tmp_path / "resultado.json").read_text(encoding="utf-8"))
+    primero, segundo = r["observed"]["attempts"]
+    assert primero["outcome"] == "material_too_large"
+    assert "100" in primero["detail"]
+    assert segundo["id"] == "agente" and segundo["outcome"] == "ok"
+    assert r["declared"]["reviewer_id"] == "agente"
+
+
+@pytest.mark.parametrize("gate", ["diff", "plan"])
+def test_without_a_cap_ollama_and_a_hand_registered_reviewer_get_nothing(
+    gate, repo: Path, monkeypatch, tmp_path, capsys,
+):
+    """Ningun valor por defecto afirma conocer una ventana de contexto: ollama y
+    una entrada a mano no reciben material adentro hasta que el dueño diga
+    cuanto entra. Vale tambien para un plan, que siempre viaja adentro."""
+    con_cambio(repo)
+    marca = tmp_path / "corrio.txt"
+    a_mano = entrada_de_chat(tmp_path, "propio", NO_DEBE_CORRER)
+    a_mano["command"] = [*a_mano["command"], str(marca)]
+    del a_mano["max_inline_bytes"]
+    ollama = entrada_catalogada("ollama")
+    extra = {}
+    if gate == "plan":
+        plan = tmp_path / "plan.md"
+        plan.write_text("# Plan" + chr(10), encoding="utf-8")
+        extra = {"gate": "plan", "material": plan}
+
+    # Con el consentimiento dado: sin el, a ollama lo frena antes eso y no el tope (#120).
+    _registro_consentido(repo, tmp_path, monkeypatch, ollama)
+    codigo = correr(repo, {"reviewers": [ollama, a_mano]}, monkeypatch, tmp_path, **extra)
+
+    assert codigo == CHAIN_EXHAUSTED
+    assert not marca.exists()
+    r = json.loads((tmp_path / "resultado.json").read_text(encoding="utf-8"))
+    assert {a["outcome"] for a in r["observed"]["attempts"]} == {"inline_limit_unset"}
+    err = capsys.readouterr().err
+    assert "skipped before receiving anything" in err
+    assert "--max-inline-bytes" in err
+
+
+def test_the_catalogue_decides_the_material_not_the_registry():
+    from disensor.reviewers import effective_material, inline_limit_required
+
+    assert effective_material(entrada_catalogada("codex")) == "agentic"
+    assert effective_material(dict(entrada_catalogada("ollama"), material="agentic")) == "inline"
+    assert inline_limit_required(dict(entrada_catalogada("ollama"), max_inline_bytes=5))
+    assert not inline_limit_required(entrada_catalogada("claude"))
+    sin_campo = {"id": "x", "source": "assistant"}
+    assert effective_material(sin_campo) == "inline"
+    assert inline_limit_required(sin_campo)
+    assert effective_material(dict(sin_campo, material="agentic")) == "agentic"
+
+
+def test_a_launcher_that_cuts_the_package_never_runs():
+    """cmd.exe corta un argumento en el primer salto de linea: un .cmd con el
+    paquete en el argv le daria al revisor la primera linea (#152)."""
+    receta = {"id": "c", "command": ["claude", "-p", "{pack}"]}
+    for lanzador in ("C:/npm/claude.cmd", "C:/npm/claude.BAT"):
+        r = ronda.argv_refusal(receta, [lanzador, "-p", "uno\ndos"], None, windows=True)
+        assert r is not None and r["outcome"] == "not_runnable"
+    assert ronda.argv_refusal(receta, ["C:/bin/claude.exe", "-p", "uno\ndos"], None, windows=True) is None
+    por_stdin = {"id": "o", "command": ["ollama", "run", "{model}"]}
+    assert ronda.argv_refusal(por_stdin, ["C:/npm/ollama.cmd", "run", "m"], None, windows=True) is None
+
+
+def test_the_windows_limit_is_measured_on_the_command_line():
+    """Un paquete de 20 000 comillas pesa 20 000 bytes y ocupa el doble en la
+    linea que recibe CreateProcess: list2cmdline escapa cada una."""
+    receta = {"id": "c", "command": ["claude", "-p", "{pack}"]}
+    comillas = '"' * 20_000
+    assert len(comillas.encode("utf-8")) < 24_000
+    r = ronda.argv_refusal(receta, ["C:/bin/claude.exe", "-p", comillas], None, windows=True)
+    assert r is not None and r["outcome"] == "material_too_large"
+    assert "32767" in r["detail"]
+    assert ronda.argv_refusal(receta, ["C:/bin/claude.exe", "-p", "x" * 20_000], None, windows=True) is None
+
+
+def test_the_posix_limits_are_one_argument_and_the_whole_exec():
+    receta = {"id": "g", "command": ["gemini", "--prompt", "{pack}"]}
+    largo = ["/bin/gemini", "--prompt", "x" * 140_000]
+    r = ronda.argv_refusal(receta, largo, {}, windows=False, linux=True, arg_max=10**9)
+    assert r is not None and "one argument" in r["detail"]
+    assert ronda.argv_refusal(receta, largo, {}, windows=False, linux=False, arg_max=10**9) is None
+    r = ronda.argv_refusal(
+        receta, ["/bin/gemini", "--prompt", "x" * 2_000], {"A": "b"},
+        windows=False, linux=False, arg_max=1_000,
+    )
+    assert r is not None and "1000" in r["detail"]
+
+
+def test_the_inline_diff_does_not_depend_on_the_users_git(repo: Path, monkeypatch):
+    """`diff-tree` no lee la configuracion de diff del usuario, salvo
+    core.quotepath, que va fijo; GIT_DIFF_OPTS le gana hasta a un --unified
+    explicito, asi que no se hereda (#152)."""
+    from disensor import gitctx
+
+    nl = chr(10)
+    lineas = [f"v{i} = {i}" for i in range(30)]
+    (repo / "año.py").write_text(nl.join(lineas) + nl, encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base larga")
+    base = git(repo, "rev-parse", "HEAD")
+    lineas[15] = "v15 = 'cambiada'"
+    (repo / "año.py").write_text(nl.join(lineas) + nl, encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "cambio en el medio")
+    head = git(repo, "rev-parse", "HEAD")
+    limpio = gitctx.diff_bytes(base, head, repo).decode("utf-8")
+    assert '"a/a\\303\\261o.py"' in limpio, "la ruta no ASCII va citada, como con quotepath por defecto"
+    contexto = [linea for linea in limpio.splitlines() if linea.startswith(" v")]
+    assert contexto == [" v12 = 12", " v13 = 13", " v14 = 14", " v16 = 16", " v17 = 17", " v18 = 18"]
+
+    for clave, valor in [("diff.noprefix", "true"), ("core.quotepath", "false"),
+                         ("diff.context", "9"), ("diff.renames", "false")]:
+        git(repo, "config", clave, valor)
+    monkeypatch.setenv("GIT_DIFF_OPTS", "--unified=9")
+    assert gitctx.diff_bytes(base, head, repo).decode("utf-8") == limpio
+
+
+ESCRIBE_SU_CWD = """import os
+import sys
+from pathlib import Path
+Path(sys.argv[1]).write_text(os.getcwd(), encoding="utf-8")
+"""
+
+
+def test_each_attempt_runs_from_a_private_directory_that_is_gone_after(tmp_path, monkeypatch):
+    import tempfile
+
+    temporal = tmp_path / "temporal"
+    temporal.mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(temporal))
+    revisor = entrada("falso", "openai", revisor_falso(tmp_path, "falso", ESCRIBE_SU_CWD))
+    cwds = []
+    for n in range(2):
+        informe = tmp_path / f"informe-{n}.md"
+        assert run_reviewer(revisor, "paquete", informe, 30)["outcome"] == "ok"
+        cwds.append(Path(informe.read_text(encoding="utf-8")).resolve())
+    assert cwds[0] != cwds[1]
+    for cwd in cwds:
+        assert cwd.parent == temporal.resolve() and cwd.name.startswith("disensor-reviewer-")
+        assert not cwd.exists()
+
+
+def test_a_package_with_a_nul_never_travels_as_an_argument(tmp_path):
+    informe = tmp_path / "informe.md"
+    con_nul = entrada("falso", "openai", revisor_falso(tmp_path, "falso", ESCRIBE_Y_SALE_BIEN) + ["{pack}"])
+    r = run_reviewer(con_nul, "antes" + chr(0) + "despues", informe, 30)
+    assert r["outcome"] == "not_runnable" and "standard input" in r["detail"]
+    assert not informe.exists()
+
+
+COPIA_EL_PAQUETE = """import sys
+from pathlib import Path
+Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())
+"""
+
+
+def _tapa_a_py(repo: Path) -> None:
+    (repo / ".gitattributes").write_text("a.py -diff\n", encoding="utf-8")
+    (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+    (repo / "logo.png").write_bytes(b"PNG" + bytes([0]) + b"imagen" * 50)
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "tapa a.py")
+    git(repo, "remote", "add", "origin", "https://github.com/mio/repo.git")
+
+
+def _copiador(tmp_path: Path) -> dict:
+    return {"reviewers": [dict(
+        entrada("falso", "openai", revisor_falso(tmp_path, "falso", COPIA_EL_PAQUETE), stdin="pack"),
+        egress="local",
+    )]}
+
+
+def test_an_agentic_reviewer_gets_the_diff_when_attributes_hide_text(repo: Path, monkeypatch, tmp_path):
+    from disensor import gitctx
+
+    if gitctx.git_version(repo) < gitctx.ATTRIBUTES_IGNORED_SINCE:
+        pytest.skip("ignoring the repository's attributes needs git 2.41")
+    _tapa_a_py(repo)
+    assert correr(repo, _copiador(tmp_path), monkeypatch, tmp_path) == OK
+
+    paquete = (tmp_path / "informe.md").read_text(encoding="utf-8")
+    assert "## The diff under review" in paquete and "+x = 2" in paquete
+    r = json.loads((tmp_path / "resultado.json").read_text(encoding="utf-8"))
+    assert r["hashes"]["material_hash"].startswith("sha256:")
+    assert r["observed"]["binary_files"] == [{
+        "status": "A", "old_path": None, "new_path": "logo.png",
+        "old_oid": None, "new_oid": git(repo, "rev-parse", "HEAD:logo.png"), "binary_content": True,
+    }]
+
+
+def test_a_round_with_a_git_that_cannot_ignore_the_attributes_runs_no_one(
+    repo: Path, monkeypatch, tmp_path, capsys,
+):
+    from disensor import gitctx
+
+    _tapa_a_py(repo)
+    monkeypatch.setattr(gitctx, "git_version", lambda cwd: (2, 39))
+    assert correr(repo, _copiador(tmp_path), monkeypatch, tmp_path) == ronda.ERROR
+    assert "2.41 or later" in capsys.readouterr().err
+    assert not (tmp_path / "informe.md").exists()
+
+
+PLAN_DEL_PR = Path(__file__).resolve().parents[1] / "spec" / "examples" / "example_1_plan_gate.json"
+
+
+def _con_plan(repo: Path, *, roto: bool = False) -> dict:
+    plan = json.loads(PLAN_DEL_PR.read_text(encoding="utf-8"))
+    evento = plan["event"]["event_id"]
+    (repo / ".residue").mkdir(exist_ok=True)
+    (repo / ".residue" / f"{evento}.json").write_text(json.dumps(plan), encoding="utf-8")
+    if roto:
+        (repo / ".residue" / "1a2b3c4d-0000-4000-8000-000000000000.json").write_text("{", encoding="utf-8")
+    (repo / "b.py").write_text("y = 2\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "plan y codigo")
+    return plan
+
+
+def test_a_diff_round_delivers_the_commitments_of_the_plans_of_the_pull_request(
+    repo: Path, monkeypatch, tmp_path, capsys,
+):
+    from disensor.commitments import commitments_of
+    from disensor.pack import canonical_pack_hash
+
+    plan = _con_plan(repo)
+    evento = plan["event"]["event_id"]
+    esperados, _ = commitments_of(plan, f".residue/{evento}.json")
+    registro = {"reviewers": [dict(
+        entrada("falso", "openai", revisor_falso(tmp_path, "falso", ESCRIBE_Y_SALE_BIEN)), egress="local",
+    )]}
+    assert correr(repo, registro, monkeypatch, tmp_path) == OK
+    r = json.loads((tmp_path / "resultado.json").read_text(encoding="utf-8"))
+    assert r["observed"]["commitments"] == [c.anchor() for c in esperados]
+    assert [c["finding"] for c in r["observed"]["commitments"]] == ["h1", "h2", "h3", "h4"]
+    assert r["hashes"]["pack_hash"] == canonical_pack_hash(
+        "diff", repository=r["repository"], base=r["anchors"]["merge_base_oid"],
+        head=r["anchors"]["head_oid"], commitments=tuple(esperados),
+    )
+    assert "4 commitment(s) of the plans of this pull request reach the reviewer" in capsys.readouterr().err
+
+
+def test_a_candidate_that_does_not_read_is_said_and_the_round_goes_on(repo: Path, monkeypatch, tmp_path, capsys):
+    _con_plan(repo, roto=True)
+    registro = {"reviewers": [dict(
+        entrada("falso", "openai", revisor_falso(tmp_path, "falso", ESCRIBE_Y_SALE_BIEN)), egress="local",
+    )]}
+    assert correr(repo, registro, monkeypatch, tmp_path) == OK
+    r = json.loads((tmp_path / "resultado.json").read_text(encoding="utf-8"))
+    assert len(r["observed"]["commitments"]) == 4
+    assert r["observed"]["commitment_diagnostics"] == [{
+        "path": ".residue/1a2b3c4d-0000-4000-8000-000000000000.json", "reason": "unreadable",
+        "detail": "not a JSON document at the reviewed head",
+    }]
+    assert "its commitments do not reach the reviewer" in capsys.readouterr().err
+
+
+def test_commitments_count_against_the_limit_of_a_reviewer_that_reads_the_range(
+    repo: Path, monkeypatch, tmp_path,
+):
+    registro = {"reviewers": [dict(
+        entrada("falso", "openai", revisor_falso(tmp_path, "falso", ESCRIBE_Y_SALE_BIEN)),
+        egress="local", max_inline_bytes=4000,
+    )]}
+    (repo / "c.py").write_text("z = 3\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "sin plan")
+    assert correr(repo, registro, monkeypatch, tmp_path) == OK, "sin compromisos no se mide nada nuevo"
+
+    (tmp_path / "resultado.json").unlink()
+    (tmp_path / "informe.md").unlink()
+    _con_plan(repo)
+    assert correr(repo, registro, monkeypatch, tmp_path) != OK
+    r = json.loads((tmp_path / "resultado.json").read_text(encoding="utf-8"))
+    assert r["observed"]["attempts"][0]["outcome"] == "material_too_large"

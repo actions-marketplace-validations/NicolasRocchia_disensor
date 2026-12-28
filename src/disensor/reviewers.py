@@ -96,6 +96,9 @@ CATALOG: dict[str, dict] = {
             "-c", "skills.bundled.enabled=false",
         ],
         "stdin": "pack",
+        # Lee el rango con git por su cuenta: medido en la ronda del evento
+        # c38bae3b, cuyo informe lista los `git diff` que corrio sobre el rango.
+        "material": "agentic",
         "hardening": "verified",
         # La politica del home aislado, versionada: que home, que entorno, que
         # cwd, que invariantes. Se persiste al registrar y se compara como el
@@ -131,6 +134,7 @@ CATALOG: dict[str, dict] = {
         # corrida: el CLI no estaba instalado donde se cambio esto.
         "model": None,
         "command": ["gemini", "--model", "{model}", "--prompt", "{pack}"],
+        "material": "inline",
         "hardening": "unverified",
         "egress": "cloud",
         "provider": "Google",
@@ -146,12 +150,21 @@ CATALOG: dict[str, dict] = {
         "model": None,
         "command": ["ollama", "run", "{model}"],
         "stdin": "pack",
+        "material": "inline",
+        # Corta el prompt a su `num_ctx` sin avisar, y el runner no ve ni esa
+        # ventana ni el corte: cuanto entra lo afirma el dueño (#152).
+        "inline_limit_required": True,
         "hardening": "unverified",
-        "egress": "local",
-        "provider": "local",
+        # Ni `ollama run <modelo>:cloud` ni un OLLAMA_HOST remoto se ven desde
+        # el argv: el runner no distingue el modelo servido aca del que no (#120).
+        "egress": "unknown",
+        "provider": "Ollama",
         "notes": (
-            "Runs locally: nothing leaves the machine, which makes it the answer for a "
-            "private repository that cannot send code to a third party. Hardening not tested."
+            "A model pulled and served on this machine sends nothing out, which makes it the "
+            "answer for a private repository that cannot send code to a third party. A `:cloud` "
+            "model, or an OLLAMA_HOST that points at another server, does send the material "
+            "out, and the runner cannot tell them apart: it asks for consent either way. "
+            "Hardening not tested."
         ),
     },
     "claude": {
@@ -174,6 +187,8 @@ CATALOG: dict[str, dict] = {
         # #108 visto del lado de Claude. No cubre al repositorio revisado: esa
         # prueba hostil no se corrio, y por eso sigue `unverified`.
         "command": ["claude", "-p", "{pack}", "--safe-mode", "--model", "{model}"],
+        # Sin --allowedTools no esta medido que pueda correr `git diff`.
+        "material": "inline",
         "hardening": "unverified",
         "egress": "cloud",
         "provider": "Anthropic",
@@ -259,6 +274,65 @@ def has_material_channel(command, stdin: str | None) -> bool:
     return stdin == "pack" or "{pack}" in list(command or [])
 
 
+MATERIAL_MODES = ("agentic", "inline")
+
+
+def effective_material(entry: dict) -> str:
+    """How this reviewer gets the change of a diff round: from git itself, or in its package.
+
+    For an entry built from the catalogue it comes from the recipe, never from
+    the registry, which is JSON anyone edits: `agentic` written there by hand
+    would hand a chat model a package that only names the range (#152).
+    Anything else is `inline` unless its owner registered it otherwise.
+    """
+    receta = CATALOG.get(entry.get("id")) if entry.get("source") == "catalog" else None
+    if receta:
+        return receta.get("material", "inline")
+    return "agentic" if entry.get("material") == "agentic" else "inline"
+
+
+def effective_egress(entry: dict) -> str:
+    """Where this reviewer sends the material, as far as the runner can claim.
+
+    For an entry built from the catalogue the current recipe decides, not what
+    the registry stored when it was registered: an `ollama` entry registered
+    as `local` before #120 would keep receiving material with no consent.
+    `local` on any other entry is its owner's claim.
+    """
+    receta = CATALOG.get(entry.get("id")) if entry.get("source") == "catalog" else None
+    if receta:
+        return receta["egress"]
+    return entry.get("egress") if entry.get("egress") in ("local", "cloud") else "unknown"
+
+
+def effective_provider(entry: dict) -> str:
+    """Who receives the material, named by the current recipe for a catalogued entry."""
+    receta = CATALOG.get(entry.get("id")) if entry.get("source") == "catalog" else None
+    return (receta.get("provider") if receta else entry.get("provider")) or ""
+
+
+def inline_limit(entry: dict) -> int | None:
+    """The largest package with material inside this reviewer takes, as its owner set it."""
+    valor = entry.get("max_inline_bytes")
+    if isinstance(valor, bool) or not isinstance(valor, int) or valor <= 0:
+        return None
+    return valor
+
+
+def inline_limit_required(entry: dict) -> bool:
+    """Whether this reviewer takes no package with material inside until its owner sets a limit.
+
+    A backend that cuts a prompt to its context window without saying so turns
+    a package that did not fit into a review of part of it, and the round
+    cannot see the cut. A default here would claim to know a window it does
+    not (#152).
+    """
+    receta = CATALOG.get(entry.get("id")) if entry.get("source") == "catalog" else None
+    if receta:
+        return bool(receta.get("inline_limit_required"))
+    return True
+
+
 def _is_known_placeholder(arg: str) -> bool:
     return arg in PLACEHOLDERS or arg == "{model}"
 
@@ -316,6 +390,8 @@ def build_entry(
     egress: str = "unknown",
     provider: str = "",
     executable: str | None = None,
+    material: str | None = None,
+    max_inline_bytes: int | None = None,
 ) -> dict:
     """The entry as it will be stored, with hardening decided rather than declared.
 
@@ -331,11 +407,22 @@ def build_entry(
     errors = validate_command(command)
     if errors:
         raise ReviewerError("; ".join(errors))
+    if material is not None and from_catalog:
+        raise ReviewerError(
+            "--material is for an entry outside the catalogue: a catalogued recipe brings its own"
+        )
+    if material is not None and material not in MATERIAL_MODES:
+        raise ReviewerError(f"--material has to be one of {', '.join(MATERIAL_MODES)}")
+    if max_inline_bytes is not None and (
+        isinstance(max_inline_bytes, bool) or not isinstance(max_inline_bytes, int)
+        or max_inline_bytes <= 0
+    ):
+        raise ReviewerError("--max-inline-bytes has to be a positive number of bytes")
     if "{model}" in list(command) and not model:
         raise ReviewerError(
-            "this recipe puts the model in the command, so it needs --model: without uno el "
-            "argumento queda vacio y el revisor corre lo que tenga por defecto mientras la "
-            "declaracion afirma otra cosa"
+            "this recipe puts the model in the command, so it needs --model: without one the "
+            "argument stays empty and the reviewer runs whatever its default is while the "
+            "declaration claims another model"
         )
     if executable is not None:
         if not programs.is_absolute(executable) or not os.path.isfile(executable):
@@ -402,6 +489,10 @@ def build_entry(
         entry["isolation"] = receta["isolation"]
     if a_mano:
         entry["executable_source"] = "manual"
+    if not receta:
+        entry["material"] = material or "inline"
+    if max_inline_bytes is not None:
+        entry["max_inline_bytes"] = max_inline_bytes
     return entry
 
 
@@ -428,7 +519,7 @@ def consent_key(entry: dict, repository: str) -> str:
 
 
 def has_consent(entry: dict, repository: str) -> bool:
-    if entry.get("egress") == "local":
+    if effective_egress(entry) == "local":
         return True  # no sale nada de la maquina: no hay nada que consentir
     return consent_key(entry, repository) in set(load_registry().get("consents", []))
 
@@ -561,6 +652,18 @@ def describe(entry: dict) -> str:
         f"  command:    {' '.join(entry['command'])}",
         f"  hardening:  {entry['hardening']}",
     ]
+    if effective_material(entry) == "agentic":
+        lineas.append("  material:   agentic, it reads the range of a diff round with git itself")
+    else:
+        lineas.append("  material:   inline, the change of a diff round travels inside its package")
+    tope = inline_limit(entry)
+    if tope is not None:
+        lineas.append(f"  inline cap: {tope} bytes for a package with material inside")
+    elif inline_limit_required(entry):
+        lineas.append(
+            "  inline cap: NOT SET, so it takes no package with material inside (a diff round, "
+            "a plan, an architecture decision) until registered with --max-inline-bytes"
+        )
     if entry.get("isolation"):
         lineas.append(
             f"  isolation:  {entry['isolation']}, home {codex_home.home_dir(entry['id'])} "
@@ -571,15 +674,19 @@ def describe(entry: dict) -> str:
             "  note:       the executable was named by hand, so the hardening stays unverified: "
             "the hostile test ran against the binary the installation resolves, not this file"
         )
-    if entry.get("egress") == "cloud":
+    egress = effective_egress(entry)
+    if egress == "cloud":
         lineas.append(
             f"  EGRESS:     the material under review LEAVES this machine towards "
-            f"{entry.get('provider') or 'a third party'}"
+            f"{effective_provider(entry) or 'a third party'}"
         )
-    elif entry.get("egress") == "local":
+    elif egress == "local":
         lineas.append("  egress:     local, nothing leaves the machine")
     else:
-        lineas.append("  EGRESS:     unknown, assume it may use the network")
+        lineas.append(
+            "  EGRESS:     unknown, assume it may use the network. No material is sent "
+            "without the owner's consent for the repository"
+        )
     return "\n".join(lineas)
 
 
@@ -682,6 +789,8 @@ def _add(args) -> int:
             args.id, receta["family"], args.model or receta["model"],
             receta["command"], from_catalog=True,
             executable=getattr(args, "executable", None),
+            material=getattr(args, "material", None),
+            max_inline_bytes=getattr(args, "max_inline_bytes", None),
         )
     else:
         if getattr(args, "executable", None):
@@ -699,6 +808,8 @@ def _add(args) -> int:
         entry = build_entry(
             args.id, args.family, args.model, args.command,
             from_catalog=False, stdin=args.stdin, egress=args.egress,
+            material=getattr(args, "material", None),
+            max_inline_bytes=getattr(args, "max_inline_bytes", None),
         )
 
     print("About to register this reviewer:\n")
@@ -724,9 +835,10 @@ def _add(args) -> int:
     # comportamiento a proposito: `--yes` lo pasa cualquiera que corra el
     # comando, agente incluido, y hacerlo consentir le abria un segundo camino
     # para darse a si mismo lo que #84 separa del agente.
-    if entry.get("egress") != "local" and not args.yes:
+    if effective_egress(entry) != "local" and not args.yes:
+        verbo = "would" if effective_egress(entry) == "cloud" else "may"
         print(
-            "The material under review would leave this machine. Re-run with --yes to register "
+            f"The material under review {verbo} leave this machine. Re-run with --yes to register "
             "it, or register a local reviewer instead.\n"
             "Registering authorises nothing: no repository's material is sent until the owner "
             f"consents for it, from that repository, with `disensor reviewer consent {args.id}`."
@@ -736,7 +848,7 @@ def _add(args) -> int:
     data["reviewers"].append(entry)
     save_registry(data)
     print(f"registered {args.id} in {REGISTRY}")
-    if entry.get("egress") != "local":
+    if effective_egress(entry) != "local":
         print(
             "Nothing will be sent yet: each repository needs the owner's consent, given from it "
             f"with `disensor reviewer consent {args.id}`. An agent does not give it."
@@ -857,7 +969,7 @@ def _consent(args) -> int:
         print(f"withdrawn: {args.id} can no longer receive the material of {repositorio}")
         return 0
 
-    if entry.get("egress") == "local":
+    if effective_egress(entry) == "local":
         print(f"{args.id} runs locally: nothing leaves the machine, so there is nothing to authorise")
         return 0
 
@@ -874,7 +986,7 @@ def _consent(args) -> int:
     save_registry(data)
     print(
         f"authorised: the material of {repositorio} may be sent to "
-        f"{entry.get('provider') or 'this reviewer'}.\n"
+        f"{effective_provider(entry) or 'this reviewer'}.\n"
         "This covers this repository, this recipe and these executable bytes. Another project, "
         "a changed command or a replaced binary needs its own authorisation.\n"
         f"recorded with it: {describe_consent({'recorded': True, **registro})}. "

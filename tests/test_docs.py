@@ -12,6 +12,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from disensor import __version__
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -198,8 +200,374 @@ def test_the_schema_declares_the_version_the_tool_enforces():
         )
 
 
+def test_every_action_this_repository_runs_is_pinned_to_a_commit():
+    """Fijado por SHA, con la versión en un comentario (#154).
+
+    El README pide fijar esta Action por SHA porque un tag se puede mover, y
+    adentro usaba `actions/setup-python@v5`: quien la fijaba seguía dependiendo
+    de adónde apuntara `v5`. Lo mismo valía para los workflows propios.
+    """
+    linea_uses = re.compile(r"^\s*(?:-\s*)?uses:")
+    patron = re.compile(r"^\s*(?:-\s*)?uses:\s*(\S+)(?:\s+#\s*(\S+))?\s*$")
+    archivos = [
+        ROOT / "action.yml",
+        ROOT / ".github" / "workflows" / "ci.yml",
+        ROOT / ".github" / "workflows" / "disensor.yml",
+        ROOT / ".github" / "workflows" / "release.yml",
+    ]
+    for archivo in archivos:
+        lineas = [l for l in archivo.read_text(encoding="utf-8").splitlines() if linea_uses.match(l)]
+        assert lineas, f"{archivo.name}: no hay ningún uses, y el test pasaría en vacío"
+        for linea in lineas:
+            m = patron.match(linea)
+            assert m, f"{archivo.name}: no se entiende la línea {linea.strip()!r}"
+            ref, version = m.group(1), m.group(2)
+            if ref.startswith("./"):
+                continue
+            assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref), (
+                f"{archivo.name}: {ref} no está fijado a un commit"
+            )
+            assert version and version.startswith("v"), (
+                f"{archivo.name}: {ref} no dice en un comentario qué versión es"
+            )
+
+
+def test_the_workflow_init_writes_runs_no_action_by_tag():
+    """El checkout corre en el job del gate, antes que el gate (#169).
+
+    `init` fijaba disensor por SHA y dejaba `actions/checkout@v4`. El SHA es el
+    mismo que usan los workflows de este repositorio: cuando un bump lo mueve
+    en ci.yml, este test obliga a moverlo en lo que `init` escribe.
+    """
+    from disensor.init import CHECKOUT, WORKFLOW
+
+    usos = [l.split("uses:", 1)[1].strip() for l in WORKFLOW.splitlines() if "uses:" in l]
+    assert usos == [CHECKOUT, f"NicolasRocchia/disensor@v{__version__}"]
+    assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}  # v\d+\.\d+\.\d+", CHECKOUT)
+    for ruta in (
+        ROOT / ".github" / "workflows" / "ci.yml",
+        ROOT / ".github" / "workflows" / "disensor.yml",
+        ROOT / "docs" / "ejemplo-workflow.yml",
+        ROOT / "README.md",
+        ROOT / "README.es.md",
+    ):
+        texto = ruta.read_text(encoding="utf-8")
+        assert f"uses: {CHECKOUT}\n" in texto, f"{ruta.name} no usa el checkout que escribe init"
+        assert "actions/checkout@v" not in texto, f"{ruta.name} deja un checkout por tag"
+
+
+def test_every_documented_gate_runs_again_when_the_base_of_a_pr_changes():
+    """Sin `edited`, cambiar la base del PR no vuelve a correr el gate y el check
+    queda verde desde la base vieja. El auto-gate vive fuera de ci.yml para que
+    una edicion no repita la matriz ni deje tests salteados que cuenten como
+    aprobados en el ultimo check suite."""
+    from disensor.init import WORKFLOW, _gate_job_may_not_count, _reruns_on_base_change
+
+    workflows = ROOT / ".github" / "workflows"
+    for ruta in (workflows / "disensor.yml", ROOT / "docs" / "ejemplo-workflow.yml"):
+        texto = ruta.read_text(encoding="utf-8")
+        assert _reruns_on_base_change(texto), ruta.name
+        assert not _gate_job_may_not_count(texto), f"{ruta.name} condiciona el job del gate"
+    bloque = WORKFLOW[WORKFLOW.index("on:\n"):WORKFLOW.index("permissions:")]
+    bloque = "\n".join(l for l in bloque.splitlines() if not l.lstrip().startswith("#")) + "\n"
+    for ruta in (ROOT / "README.md", ROOT / "README.es.md"):
+        assert bloque in ruta.read_text(encoding="utf-8"), f"{ruta.name} no documenta el disparador de init"
+    assert "NicolasRocchia/disensor@" not in (workflows / "ci.yml").read_text(encoding="utf-8")
+
+
+def pasos_run(texto):
+    """Los `- run:` de un workflow, con los bloques plegados (`>-`) ya unidos.
+
+    Sin PyYAML a propósito: los tests no suman dependencias para leer tres
+    archivos. Alcanza con las dos formas que usan los workflows de este
+    repositorio, una línea o un bloque plegado.
+    """
+    lineas = texto.splitlines()
+    pasos = []
+    for i, linea in enumerate(lineas):
+        if not linea.strip().startswith("- run:"):
+            continue
+        valor = linea.split("run:", 1)[1].strip()
+        if valor in (">-", ">"):
+            sangria = len(linea) - len(linea.lstrip())
+            cuerpo = []
+            for siguiente in lineas[i + 1:]:
+                if siguiente.strip() and len(siguiente) - len(siguiente.lstrip()) <= sangria:
+                    break
+                cuerpo.append(siguiente.strip())
+            valor = " ".join(c for c in cuerpo if c)
+        pasos.append(valor)
+    return pasos
+
+
+def problema_de_run_en_linea(valor):
+    """Por qué un `run:` de una línea no dice lo que parece, o None.
+
+    `valor` es lo que sigue a `run:` en la misma línea. Los bloques (`|`, `>`)
+    y los escalares entre comillas no se miran: ahí `: ` y ` #` son texto.
+    """
+    if not valor or valor[0] in "|>'\"":
+        return None
+    if valor.startswith("#"):
+        return "es solo un comentario y el paso queda sin comando"
+    if ": " in valor or valor.endswith(":"):
+        return "tiene ': ' y YAML lo lee como mapping; va en un bloque"
+    if " #" in valor:
+        return "se corta en ' #'"
+    return None
+
+
+def test_no_one_line_run_reads_as_a_mapping():
+    """Un `run:` en una línea con `: ` adentro rompe el archivo entero.
+
+    El release de #170 instalaba con `--only-binary :all: -r ...` en una sola
+    línea. En un escalar plano, `: ` abre un mapping: GitHub rechazó el
+    workflow antes de arrancar un job y los tests, que lo leían como texto,
+    pasaban. Lo mismo vale para ` #`, que corta el comando en un comentario,
+    y para un `run:` seguido solo de un comentario, que queda nulo.
+    """
+    archivos = [ROOT / "action.yml", *sorted((ROOT / ".github" / "workflows").glob("*.yml"))]
+    vistos = 0
+    for archivo in archivos:
+        for linea in archivo.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^\s*(?:-\s*)?run:\s*(.*)$", linea)
+            if not m:
+                continue
+            valor = m.group(1)
+            if valor and valor[0] not in "|>'\"":
+                vistos += 1
+            problema = problema_de_run_en_linea(valor)
+            assert problema is None, f"{archivo.name}: {valor!r} {problema}"
+    assert vistos, "no hay ningún run en una línea, y el test pasaría en vacío"
+
+
+def test_the_one_line_run_guard_catches_what_it_claims():
+    """El guardián, contra las líneas que tiene que rechazar y las que no.
+
+    La primera es la que rompió el release. La de solo comentario la encontró
+    el revisor de la ronda de #190: pasaba las dos aserciones de entonces y
+    YAML la lee como `run: null`.
+    """
+    rechazadas = [
+        "python -m pip install --only-binary :all: -r requirements-release.txt",
+        "echo listo:",
+        "python -m build # sin aislamiento",
+        "# build release",
+        "#",
+    ]
+    for valor in rechazadas:
+        assert problema_de_run_en_linea(valor), f"{valor!r} pasa y no debería"
+    aceptadas = [
+        "python -m build --no-isolation",
+        "pytest -q",
+        "git config --global core.autocrlf false",
+        "echo a:b",
+        "echo a#b",
+        ">-",
+        "|",
+        "'echo a: b'",
+        '"echo a # b"',
+        "",
+    ]
+    for valor in aceptadas:
+        assert problema_de_run_en_linea(valor) is None, f"{valor!r} se rechaza y es válido"
+
+
+def test_the_release_builds_from_a_hashed_lock():
+    """El job que arma lo que va a PyPI no resuelve versiones al construir (#170).
+
+    `pip install build` y `python -m build` bajaban el último build y, en un
+    entorno aislado, el setuptools que hubiera ese día. Sin `--no-isolation`
+    el lock no alcanza: build vuelve a bajar el backend por su cuenta.
+    """
+    from packaging.requirements import Requirement
+
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    pasos = pasos_run(workflow)
+    instalaciones = [p for p in pasos if "pip install" in p]
+    assert len(instalaciones) == 1
+    (instalacion,) = instalaciones
+    assert instalacion.endswith("-r requirements-release.txt")
+    for opcion in ("--require-hashes", "--no-deps", "--only-binary :all:"):
+        assert opcion in instalacion, f"el release instala sin {opcion}"
+    assert [p for p in pasos if "-m build" in p] == ["python -m build --no-isolation"]
+
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    m = re.search(r'^requires = \["([^"]+)"\]$', pyproject, re.M)
+    assert m, "pyproject.toml no declara un solo requisito de build en una línea"
+    backend = Requirement(m.group(1))
+
+    entrada = [
+        Requirement(l) for l in (ROOT / "requirements-release.in").read_text(encoding="utf-8").splitlines()
+        if l.strip()
+    ]
+    assert sorted(r.name for r in entrada) == ["build", backend.name]
+
+    texto = (ROOT / "requirements-release.txt").read_text(encoding="utf-8")
+    assert (
+        "uv pip compile requirements-release.in --universal --generate-hashes "
+        "--python-version 3.12 -o requirements-release.txt"
+    ) in texto
+    assert "python-version: '3.12'" in workflow
+
+    fijados = {}
+    for linea in requisitos_del_lock(texto):
+        requisito, _, hashes = linea.partition(" --hash=")
+        hashes = ("--hash=" + hashes).split()
+        assert all(re.fullmatch(r"--hash=sha256:[0-9a-f]{64}", h) for h in hashes), linea
+        req = Requirement(requisito)
+        (especificador,) = req.specifier
+        assert especificador.operator == "==", f"{req.name} no está fijado"
+        assert req.name not in fijados, f"dos versiones de {req.name}"
+        fijados[req.name] = especificador.version
+    for requerido in entrada + [backend]:
+        assert requerido.specifier.contains(fijados[requerido.name]), (
+            f"{requerido.name}=={fijados[requerido.name]} no cumple {requerido}"
+        )
+
+
+def run_scripts(texto: str) -> list[list[str]]:
+    scripts, actual = [], None
+    for linea in texto.splitlines():
+        m = re.match(r"^(\s*)(?:-\s+)?run:(.*)$", linea)
+        if m:
+            actual = (len(m.group(1)), [m.group(2)])
+            scripts.append(actual[1])
+            continue
+        if actual and (not linea.strip() or len(linea) - len(linea.lstrip()) > actual[0]):
+            actual[1].append(linea)
+        else:
+            actual = None
+    return scripts
+
+
+@pytest.mark.parametrize("paso", [
+    '      run: echo "${{ inputs.config }}"',
+    "      run: >\n        echo ${{ inputs.directory }}",
+    "      - run: |-\n          echo ${{ github.event.pull_request.title }}",
+])
+def test_the_scan_of_run_values_sees_every_form(paso):
+    assert any("${{" in linea for script in run_scripts(f"steps:\n{paso}\n") for linea in script)
+
+
+def test_no_run_of_the_action_pastes_an_expression_into_its_script():
+    scripts = run_scripts((ROOT / "action.yml").read_text(encoding="utf-8"))
+    assert len(scripts) >= 2, "action.yml no tiene los run que este test mira"
+    for script in scripts:
+        for linea in script:
+            assert "${{" not in linea, f"una expresion pegada en el script: {linea.strip()!r}"
+
+
+def test_the_action_installs_from_the_hashed_lock_into_its_own_venv():
+    """La instalación de la Action no resuelve versiones al correr (#154).
+
+    Antes `pip install` resolvía `jsonschema>=4.18` y el setuptools del
+    build contra PyPI en cada corrida: fijar la Action por SHA no congelaba
+    lo que instalaba.
+    """
+    texto = (ROOT / "action.yml").read_text(encoding="utf-8")
+    llamadas = [l.strip() for l in texto.splitlines() if re.search(r"\s-m\s", l)]
+    assert llamadas, "action.yml no corre ningún python -m, y el test pasaría en vacío"
+    for llamada in llamadas:
+        assert " -I -m " in llamada, f"python sin -I: {llamada!r}"
+
+    assert 'python -I -m venv --clear "$VENV"' in llamadas
+    assert re.search(r"^\s+VENV: \$\{\{ runner\.temp \}\}/", texto, re.M)
+    instalaciones = [l for l in llamadas if " -m pip install " in l]
+    assert len(instalaciones) == 2
+    for linea in instalaciones:
+        assert linea.startswith('"$VENV/$BIN" -I -m pip install '), (
+            f"instala fuera del venv: {linea!r}"
+        )
+    deps, propio = instalaciones
+    assert deps.endswith('-r "$ACTION_PATH/requirements-action.txt"')
+    for opcion in ("--require-hashes", "--no-deps", "--only-binary :all:"):
+        assert opcion in deps, f"las dependencias se instalan sin {opcion}"
+    assert propio.endswith('"$ACTION_PATH"')
+    for opcion in ("--no-deps", "--no-build-isolation", "--no-index"):
+        assert opcion in propio, f"disensor se instala sin {opcion}"
+    gate = [l for l in llamadas if l.startswith('"$DISENSOR_PYTHON" -I -m disensor gate ')]
+    assert len(gate) == 1
+    assert " --no-report " in gate[0], "la Action escribe un informe que nadie publica (#195)"
+
+
+def requisitos_del_lock(texto: str) -> list[str]:
+    entradas, actual = [], []
+    for linea in texto.splitlines():
+        s = linea.strip()
+        if not actual and (not s or s.startswith("#")):
+            continue
+        actual.append(s.removesuffix("\\").strip())
+        if not s.endswith("\\"):
+            entradas.append(" ".join(actual))
+            actual = []
+    assert not actual, "el lock termina en una línea continuada"
+    return entradas
+
+
+def test_the_action_lock_is_hashed_universal_and_follows_pyproject():
+    """El lock cubre todo Python que acepta pyproject, con hash en cada archivo.
+
+    El input `python-version` deja elegir cualquier Python desde el mínimo, y
+    la resolución cambia con la versión: rpds-py dejó de publicar para 3.10.
+    Un lock compilado para un solo Python dejaría sin instalación a los demás.
+    Lo que asegura que sea universal es el comando del encabezado: sin los
+    metadatos de cada archivo, este test no sabe qué Python soporta una versión
+    fijada. Eso lo prueba el job `accion` de ci.yml, que instala en 3.10 y 3.14.
+    """
+    from packaging.requirements import Requirement
+
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    m = re.search(r'^dependencies = \[(.*)\]$', pyproject, re.M)
+    assert m, "pyproject.toml no declara dependencies en una línea"
+    dependencias = [Requirement(d) for d in re.findall(r'"([^"]+)"', m.group(1))]
+    minimo = re.search(r'^requires-python = ">=3\.(\d+)"$', pyproject, re.M)
+    assert minimo, "pyproject.toml no declara requires-python como >=3.N"
+    menor = int(minimo.group(1))
+
+    entrada = [
+        Requirement(l) for l in (ROOT / "requirements-action.in").read_text(encoding="utf-8").splitlines()
+        if l.strip()
+    ]
+    assert sorted(map(str, entrada)) == sorted(map(str, dependencias + [Requirement("setuptools>=70.1")]))
+
+    texto = (ROOT / "requirements-action.txt").read_text(encoding="utf-8")
+    assert (
+        "uv pip compile requirements-action.in --universal --generate-hashes "
+        f"--python-version 3.{menor} -o requirements-action.txt"
+    ) in texto
+
+    fijados = []
+    for linea in requisitos_del_lock(texto):
+        requisito, _, hashes = linea.partition(" --hash=")
+        hashes = ("--hash=" + hashes).split()
+        assert all(re.fullmatch(r"--hash=sha256:[0-9a-f]{64}", h) for h in hashes), linea
+        req = Requirement(requisito)
+        (especificador,) = req.specifier
+        assert especificador.operator == "==", f"{req.name} no está fijado"
+        fijados.append(req)
+
+    plataformas = [
+        {"sys_platform": "linux", "platform_system": "Linux", "os_name": "posix"},
+        {"sys_platform": "darwin", "platform_system": "Darwin", "os_name": "posix"},
+        {"sys_platform": "win32", "platform_system": "Windows", "os_name": "nt"},
+    ]
+    for version in range(menor, 15):
+        for plataforma in plataformas:
+            entorno = {**plataforma, "python_version": f"3.{version}", "python_full_version": f"3.{version}.0"}
+            aplican = [r for r in fijados if r.marker is None or r.marker.evaluate(entorno)]
+            nombres = [r.name for r in aplican]
+            assert len(nombres) == len(set(nombres)), f"dos versiones del mismo paquete en {entorno}"
+            for requerido in dependencias + [Requirement("setuptools>=70.1")]:
+                (fijado,) = [r for r in aplican if r.name == requerido.name]
+                version_fijada = next(iter(fijado.specifier)).version
+                assert requerido.specifier.contains(version_fijada), (
+                    f"{fijado} no cumple {requerido} en {entorno}"
+                )
+
+
 def test_the_self_gate_pin_is_a_commit_not_a_tag_object():
-    """El SHA pineado en ci.yml tiene que ser un commit pelado.
+    """El SHA pineado en el auto-gate tiene que ser un commit pelado.
 
     `git rev-parse v0.6.3` devuelve el OBJETO TAG cuando el tag es anotado, no
     el commit, y ese SHA es exactamente el que se pineo en una ronda: parecia
@@ -212,7 +580,7 @@ def test_the_self_gate_pin_is_a_commit_not_a_tag_object():
     """
     import pytest
 
-    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    ci = (ROOT / ".github" / "workflows" / "disensor.yml").read_text(encoding="utf-8")
     shas = re.findall(r"NicolasRocchia/disensor@([0-9a-f]{40})", ci)
     assert shas, "el auto-gate ya no esta pineado por SHA"
 
@@ -298,6 +666,7 @@ def counted_realities() -> dict[str, int]:
         "shared": len(ordinal["form"]) + len(ordinal["ordinality"]),
         "vectors": sum(suites.values()),
         "last_rule": max(int(r[1:]) for r in reglas),
+        "last_check": max(implemented_checks()),
         **{f"suite_{k}": v for k, v in suites.items()},
     }
 
@@ -312,23 +681,23 @@ CLAIMS = [
      r"identificador y (\d+) de ordinalidad\)",
      ("shared", "form", "ordinality")),
     ("plano-evidencia/README.md",
-     r"los (\d+) vectores de v0\.2, v0\.3 y v0\.4",
+     r"los (\d+) vectores de v0\.2, v0\.3, v0\.4 y v0\.5",
      ("vectors",)),
     ("README.md",
-     r"(\d+) artifacts for v0\.2, (\d+) for v0\.3 and (\d+) for v0\.4",
-     ("suite_v0.2", "suite_v0.3", "suite_v0.4")),
+     r"(\d+) artifacts for v0\.2, (\d+) for v0\.3, (\d+) for v0\.4 and (\d+) for v0\.5",
+     ("suite_v0.2", "suite_v0.3", "suite_v0.4", "suite_v0.5")),
     ("README.es.md",
-     r"(\d+) artefactos para v0\.2, (\d+) para v0\.3 y (\d+) para v0\.4",
-     ("suite_v0.2", "suite_v0.3", "suite_v0.4")),
+     r"(\d+) artefactos para v0\.2, (\d+) para v0\.3, (\d+) para v0\.4 y (\d+) para v0\.5",
+     ("suite_v0.2", "suite_v0.3", "suite_v0.4", "suite_v0.5")),
     # La afirmacion de conformidad vive en "Conformance between implementations"
     # desde que el diario de releases se mudo al CHANGELOG (#68): es sobre el
     # estado de las suites, no sobre una release. La entrada 0.9.4 del CHANGELOG
     # la conserva como historia, y ahi no se vigila, porque describe esa version.
     ("README.md",
-     r"In total, conformance runs (\d+) vectors across three suites\s+plus (\d+) shared cases",
+     r"In total, conformance runs (\d+) vectors across four suites\s+plus (\d+) shared cases",
      ("vectors", "shared")),
     ("README.es.md",
-     r"En total, la conformidad corre (\d+) vectores en tres suites\s+más (\d+) casos compartidos",
+     r"En total, la conformidad corre (\d+) vectores en cuatro suites\s+más (\d+) casos compartidos",
      ("vectors", "shared")),
     # El rango de reglas escrito en la prosa de la fuente. Decia R0 a R10 con
     # trece implementadas: la misma clase de cifra que envejecio en el README
@@ -342,6 +711,24 @@ CLAIMS = [
     ("tests/test_rules.py",
      r"Tests of rules R0 to R(\d+) and of the gate checks",
      ("last_rule",)),
+    ("src/disensor/cli.py",
+     r"against the schema and rules R0 to R(\d+)\.",
+     ("last_rule",)),
+    ("src/disensor/gate.py",
+     r"Per artifact \(on top of R0 to R(\d+) of rules\.py\)",
+     ("last_rule",)),
+    ("README.md",
+     r"the validator \(rules R0 to R(\d+)\), the CI gate \(checks G1 to G(\d+)\)",
+     ("last_rule", "last_check")),
+    ("README.es.md",
+     r"el validador \(reglas R0 a R(\d+)\), el gate de CI \(chequeos G1 a G(\d+)\)",
+     ("last_rule", "last_check")),
+    ("README.md", r"# schema \+ rules R0 to R(\d+)", ("last_rule",)),
+    ("README.es.md", r"# schema \+ reglas R0 a R(\d+)", ("last_rule",)),
+    ("README.md", r"Per artifact \(rules R0 to R(\d+)\)", ("last_rule",)),
+    ("README.es.md", r"Por artefacto \(reglas R0 a R(\d+)\)", ("last_rule",)),
+    ("src/disensor/GUIDE.md", r"its own checks, G1 to G(\d+):", ("last_check",)),
+    ("src/disensor/GUIDE.es.md", r"sus propios chequeos, G1 a G(\d+):", ("last_check",)),
 ]
 
 
@@ -609,3 +996,50 @@ def test_the_published_cost_matches_the_corpus_up_to_its_date():
             f"{fecha} hay {real['token_cost']}."
         )
     assert len(fechas) == 1, f"los dos README fechan el costo distinto: {fechas}"
+
+
+def test_the_short_path_of_each_readme_ends_in_the_report():
+    from disensor.guide import guide_text
+
+    def comandos(bloque):
+        return [c for c in (l.split("#")[0].strip() for l in bloque.splitlines()) if c]
+
+    def bloques_bash(texto):
+        return re.findall(r"^```bash\n(.*?)^```", texto, re.S | re.M)
+
+    for path in [p for p in DOCS if p.name.startswith("README")]:
+        texto = path.read_text(encoding="utf-8")
+        inicio = re.search(r"^## (?:Quick start|Uso rápido)\s*$", texto, re.M)
+        assert inicio, f"{path.name}: no tiene la sección del camino corto"
+        fin = texto.index("\n## ", inicio.end())
+        bloques = bloques_bash(texto[inicio.end():fin])
+        del_dueno = comandos(bloques[0])
+        camino = [c for b in bloques for c in comandos(b)]
+        assert camino[0] == "pip install disensor" and camino[-1] == "disensor report --open", path.name
+        orden = [
+            "disensor init", "git add .claude", "disensor reviewer add", "disensor reviewer login",
+            "disensor reviewer consent", "disensor round", "disensor new", "disensor validate",
+            "git add .residue", "disensor gate",
+        ]
+        posiciones = [next(i for i, c in enumerate(camino) if c.startswith(paso)) for paso in orden]
+        assert posiciones == sorted(posiciones), f"{path.name}: el camino corto está fuera de orden"
+        assert any(c.startswith("disensor reviewer consent") for c in del_dueno), (
+            f"{path.name}: el consentimiento no está entre los pasos del dueño"
+        )
+        ronda = ("disensor round", "disensor new", "disensor validate", "disensor gate")
+        assert not any(c.startswith(ronda) for c in del_dueno), (
+            f"{path.name}: los pasos del dueño corren la ronda, que es del agente"
+        )
+        assert not any(c.startswith(("disensor prompt", "disensor pack")) for c in camino), (
+            f"{path.name}: el camino corto mezcla la ronda manual"
+        )
+        assert fin < texto.index("<!-- example-from:"), (
+            f"{path.name}: el camino corto quedó debajo del ejemplo del registro"
+        )
+        assert any("--no-workflow" in b and "disensor report --open" in b for b in bloques_bash(texto[fin:])), (
+            f"{path.name}: la sección de prueba sin CI no llega al informe"
+        )
+
+    for idioma in ("en", "es"):
+        guia = guide_text(idioma)
+        assert guia.index("disensor round") < guia.index("disensor prompt"), idioma

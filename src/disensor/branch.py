@@ -12,8 +12,9 @@ Each merge is judged the way the gate judged the PR it closed, with the gate's
 own functions over the same context: first parent as base, second parent as
 head, the range from their merge base, the policy of the tip. Whether a review
 was demanded comes from `classify_requirement`; each declaration the PR added
-goes through `judge_artifact` (G2 to G5, G8) and coverage through
-`evaluate_coverage` (G1, G6, G7). The one check left out is G9, the current
+goes through `judge_artifact` (G2 to G5, G8), coverage through
+`assess_coverage` (G1, G6, G7) and the plan follow-up through
+`assess_followups` (G10). The one check left out is G9, the current
 schema version: a superseded schema was the one in force when an old merge
 happened, and G9 exists to keep new evidence current, not to rewrite what the
 history looks like. They are still today's gates: a merge older than one of
@@ -68,7 +69,8 @@ def branch_coverage(ref: str, evidence_root: str, config_path: str, repo: Path,
     """The coverage of `ref`'s first-parent history, or why it could not be computed."""
     out = Coverage(ref=label or ref)
     try:
-        _compute(out, ref, evidence_root, config_path, Path(repo), limit)
+        with gitctx.reading_session(Path(repo)):
+            _compute(out, ref, evidence_root, config_path, Path(repo), limit)
     except (gitctx.GitError, gate.GateFailure, OSError, ValueError) as exc:
         out.error = str(exc)
     return out
@@ -189,13 +191,13 @@ def _judge_merge(out: Coverage, oid: str, parents: list[str], when: datetime, su
                                     f"modified, deleted or renamed; a declaration is written once",
                   len(requirement.demanding), len(mutations), bool(new_paths))
         return
-    if requirement.code == "all_exempt":
-        out.exempt += 1
-        return
+    exempt = requirement.code == "all_exempt"
     # Ids taken from the target as it was when the PR merged, its first parent,
     # like the gate reads them from the target tip and not from the merge base:
     # an id recorded on the target after the branch was created is just as
     # taken, and reading only the merge base would let an old branch reuse it.
+    # Read before anything is counted as exempt: the gate reads the history of
+    # every PR and fails the one that adds no declaration too.
     historical, unreadable = _historical_ids(parents[0], evidence_root, repo, blobs)
     errors: list[str] = []
     if unreadable:
@@ -213,20 +215,28 @@ def _judge_merge(out: Coverage, oid: str, parents: list[str], when: datetime, su
         gate.judge_artifact(artifact, path, config, historical, mb, head, repo, current_schema=False)
         artifacts.append(artifact)
     usable = [a for a in artifacts if a.valid]
-    coverage_errors, _notes, _demanding = gate.evaluate_coverage(usable, ordinary, config, evidence_root, config_path)
+    coverage = gate.assess_coverage(
+        usable, ordinary, config, evidence_root, config_path,
+        gate.pr_declarations(artifacts, new_paths, evidence_root, mb, head, repo),
+    )
+    coverage_errors = coverage.errors + gate.assess_followups(artifacts, coverage.witnesses).errors
     if requirement.code == "no_common_gate":
         errors.insert(0, requirement.reason)
     rejected = [a for a in artifacts if not a.valid]
-    if coverage_errors and rejected:
-        # The PR did bring a declaration and the gate would have refused it:
-        # its own error says why better than "no valid declaration" does.
+    if rejected:
+        # The gate fails a PR on any declaration it refuses, also when another
+        # one covers the change or every path is exempt. It goes before the
+        # coverage errors: its own error says why better than "no valid
+        # declaration" does.
         errors.append(f"`{rejected[0].path}`: {rejected[0].errors[0]}")
     errors.extend(coverage_errors)
-    if not errors:
+    if errors:
+        uncovered(requirement.code, errors[0], len(requirement.demanding), 0, bool(artifacts))
+    elif exempt:
+        out.exempt += 1
+    else:
         out.merges += 1
         out.covered += 1
-        return
-    uncovered(requirement.code, errors[0], len(requirement.demanding), 0, bool(artifacts))
 
 
 def _historical_ids(rev: str, evidence_root: str, repo: Path, blobs: dict[str, str | None]) -> tuple[set[str], list[str]]:
@@ -237,19 +247,9 @@ def _historical_ids(rev: str, evidence_root: str, repo: Path, blobs: dict[str, s
     at every merge base, and reading them once is enough. Files that cannot
     be read are returned apart, because the gate treats them as an error.
     """
-    r = gitctx.run_git(["--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", rev, "--", evidence_root], repo)
-    if r.returncode != 0:
-        raise gitctx.GitError(f"git ls-tree {rev[:7]} -- {evidence_root}: {r.stderr.strip() or 'failed'}")
     ids: set[str] = set()
     unreadable: list[str] = []
-    for entry in r.stdout.split("\0"):
-        if not entry:
-            continue
-        meta, _, name = entry.partition("\t")
-        parts = meta.split()
-        if len(parts) < 3 or not name.endswith(".json"):
-            continue
-        blob = parts[2]
+    for blob, name in gate.evidence_files(rev, evidence_root, repo):
         ids.add(gate.event_key(PurePosixPath(name).stem))
         if blob not in blobs:
             try:
@@ -276,13 +276,9 @@ def _valid_declarations(tip: str, evidence_root: str, repo: Path) -> tuple[list[
     check the gate applies, opens the period or counts as evidence here. The
     number of files left out travels to the panel.
     """
-    depth = len(PurePosixPath(evidence_root).parts) + 1
     valid: list[tuple[str, dict]] = []
     invalid = 0
-    for path in gitctx.list_tree(tip, evidence_root, repo):
-        pure = PurePosixPath(path)
-        if not path.endswith(".json") or len(pure.parts) != depth:
-            continue
+    for _oid, path in gate.evidence_files(tip, evidence_root, repo):
         try:
             raw = json.loads(gitctx.show_text(tip, path, repo))
         except (gitctx.GitError, UnicodeDecodeError, ValueError):
@@ -291,7 +287,7 @@ def _valid_declarations(tip: str, evidence_root: str, repo: Path) -> tuple[list[
         if not isinstance(raw, dict) or validate_artifact(raw):
             invalid += 1
             continue
-        valid.append((pure.name, raw))
+        valid.append((PurePosixPath(path).name, raw))
     return valid, invalid
 
 

@@ -38,15 +38,36 @@ from pathlib import Path
 
 from . import __version__, codex_home, gitctx, programs
 from .brief import brief_text, hash_of
-from .gate import GateFailure, classify_requirement, resolve_context
-from .pack import canonical_pack_text, deliver, material_hash, pack_hash, read_material
+from .commitments import plan_commitments
+from .gate import (
+    UNDECIDABLE,
+    GateFailure,
+    canonical_repo_path,
+    classify_requirement,
+    load_config_at,
+    resolve_context,
+)
+from .pack import (
+    canonical_pack_text,
+    deliver,
+    diff_view,
+    material_hash,
+    pack_hash,
+    read_material,
+    render_diff,
+)
 from .reviewers import (
     CATALOG,
     ReviewerError,
     consent_record,
     describe_consent,
+    effective_egress,
+    effective_material,
+    effective_provider,
     executable_fingerprint,
     has_consent,
+    inline_limit,
+    inline_limit_required,
     load_registry,
 )
 
@@ -64,7 +85,17 @@ from .reviewers import (
 # campos aditivos de `observed`, y `new --round` tolera que un resultado
 # guardado antes no los traiga. Por eso no suben el ordinal. La procedencia del
 # consentimiento de cada intento (#84) tampoco, por el mismo motivo.
-RESULT_VERSION = "disensor/round-result/v4"
+# v5: la forma de v4 mas su variante con el diff adentro, para un revisor que
+# no puede correr git (#152). Las formas de v4 no cambiaron: `new --round`
+# sigue leyendo un v4.
+# v6: el comando del diff con sus resguardos, la lista de lo que llega como
+# binario (salida de los objetos, recomputable desde las anclas), el diff
+# adentro para todos cuando los atributos del repositorio le tapan texto a un
+# `git diff` comun, y el NUL escapado. Un v4 o un v5 se siguen leyendo; su
+# `pack_hash` se recomputa con la forma de su ordinal.
+# v7: la ronda de diff lleva los compromisos de los planes del PR, y sin
+# compromisos su texto es el de v6 byte a byte.
+RESULT_VERSION = "disensor/round-result/v7"
 
 # Codigos de salida, uno por desenlace. Un llamador automatizado no deberia
 # tener que leer prosa para saber que paso, y "no se requiere ronda" no puede
@@ -74,7 +105,9 @@ ERROR = 1
 NOT_REQUIRED = 3
 CHAIN_EXHAUSTED = 4
 TREE_MODIFIED = 5
-UNDECIDABLE = 6
+# UNDECIDABLE = 6 viene de gate: el gate y round --check lo comparten.
+
+SKIPPED_WITHIN_REACH = ("no_consent", "not_authenticated", "inline_limit_unset")
 
 STATUS_ARGS = [
     # `gitctx.run_git` antepone READ_ONLY: mirar el arbol no escribe el indice
@@ -307,6 +340,114 @@ def fill_argv(
     return argv
 
 
+def inline_refusal(entry: dict, package: str) -> dict | None:
+    """Why this reviewer does not get a package with the material inside, if it does not.
+
+    Checked before anything is sent: a package cut to fit a context window is a
+    review of part of the material, and the round cannot see the cut (#152).
+    """
+    tope = inline_limit(entry)
+    if tope is None:
+        if not inline_limit_required(entry):
+            return None
+        return {
+            "id": entry["id"],
+            "outcome": "inline_limit_unset",
+            "detail": (
+                "this reviewer gets the material inside its package, and its backend may cut a "
+                "prompt longer than its context window without saying so. How much fits is the "
+                "owner's to say: register it again with --max-inline-bytes N, N being what fits "
+                "in the model's effective context window with room for the answer"
+            ),
+        }
+    largo = len(package.encode("utf-8"))
+    if largo > tope:
+        return {
+            "id": entry["id"],
+            "outcome": "material_too_large",
+            "detail": (
+                f"the package is {largo} bytes and this reviewer takes at most {tope} "
+                "(--max-inline-bytes)"
+            ),
+        }
+    return None
+
+
+WINDOWS_COMMAND_LINE = 32767
+LINUX_ARG_STRLEN = 131072
+SCRIPT_LAUNCHERS = {".cmd", ".bat"}
+
+
+def argv_refusal(
+    entry: dict, argv: list[str], env: dict | None, *,
+    windows: bool = os.name == "nt", linux: bool = sys.platform.startswith("linux"),
+    arg_max: int | None = None,
+) -> dict | None:
+    """Why the package cannot travel in this argv, measured on the line the system gets.
+
+    Only for a recipe that passes the package as an argument. On Windows the
+    limit is the whole command line `CreateProcess` receives, quoting included,
+    and a .cmd or .bat launcher goes through cmd.exe, which cuts an argument at
+    its first line break: the reviewer would get the first line of the package.
+    """
+    if "{pack}" not in list(entry.get("command", [])):
+        return None
+    if windows:
+        if Path(argv[0]).suffix.lower() in SCRIPT_LAUNCHERS:
+            return {
+                "id": entry["id"],
+                "outcome": "not_runnable",
+                "detail": (
+                    f"{argv[0]} is a {Path(argv[0]).suffix} launcher, and cmd.exe cuts an argument "
+                    "at its first line break: the reviewer would get the first line of the package. "
+                    "Register the native executable of the CLI instead"
+                ),
+            }
+        unidades = len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2 + 1
+        if unidades > WINDOWS_COMMAND_LINE:
+            return {
+                "id": entry["id"],
+                "outcome": "material_too_large",
+                "detail": (
+                    f"the command line would be {unidades} UTF-16 code units with its terminator, "
+                    f"and Windows takes at most {WINDOWS_COMMAND_LINE}"
+                ),
+            }
+        return None
+    if linux:
+        mayor = max(len(os.fsencode(a)) + 1 for a in argv)
+        if mayor > LINUX_ARG_STRLEN:
+            return {
+                "id": entry["id"],
+                "outcome": "material_too_large",
+                "detail": (
+                    f"an argument would be {mayor} bytes with its terminator, and Linux takes at "
+                    f"most {LINUX_ARG_STRLEN} in one argument"
+                ),
+            }
+    if arg_max is None:
+        try:
+            arg_max = os.sysconf("SC_ARG_MAX")
+        except (AttributeError, ValueError, OSError):
+            arg_max = -1
+    if arg_max <= 0:
+        return None
+    entorno = os.environ if env is None else env
+    total = sum(len(os.fsencode(a)) + 1 for a in argv)
+    total += sum(len(os.fsencode(f"{k}={v}")) + 1 for k, v in entorno.items())
+    total += 8 * (len(argv) + len(entorno) + 2)
+    if total > arg_max:
+        return {
+            "id": entry["id"],
+            "outcome": "material_too_large",
+            "detail": (
+                f"the arguments and the environment would take {total} bytes, and this system "
+                f"takes at most {arg_max}"
+            ),
+        }
+    return None
+
+
 def run_reviewer(entry: dict, package: str, report: Path, timeout: int) -> dict:
     """Run one reviewer. Returns what was observed, never an opinion about it."""
     # La ruta absoluta y no el nombre: en Windows un CLI instalado por npm es un
@@ -356,13 +497,24 @@ def run_reviewer(entry: dict, package: str, report: Path, timeout: int) -> dict:
         entry["command"], executable,
         package=package, report=report, model=entry.get("model", ""),
     )
+    if any("\0" in arg for arg in argv):
+        return {
+            "id": entry["id"],
+            "outcome": "not_runnable",
+            "detail": (
+                "this recipe passes the package as an argument and the package holds a NUL byte, "
+                "which no argument can carry: use a recipe that reads it from standard input"
+            ),
+        }
 
     # El cwd lo fija el runner, nunca la entrada: un directorio fuera del
-    # repositorio. Bajo una politica de aislamiento (#108) lo fija la
-    # politica, junto con el entorno y lo que agrega al argv; si la politica
-    # no se puede aplicar, el intento termina aca con su motivo y la cadena
-    # sigue con el proximo revisor. No se corre degradado.
-    lanzamiento = codex_home.Launch(argv=argv, env=None, cwd=Path(tempfile.gettempdir()))
+    # repositorio, nuevo y privado en cada intento. El temporal comun lo puede
+    # compartir otro usuario, que deja ahi lo que el revisor lee desde su cwd;
+    # lo que lea de los directorios de arriba no lo cambia esto. Bajo una
+    # politica de aislamiento (#108) lo fija la politica, junto con el entorno
+    # y lo que agrega al argv; si la politica no se puede aplicar, el intento
+    # termina aca con su motivo y la cadena sigue con el proximo revisor. No
+    # se corre degradado.
     politica = entry.get("isolation")
     if politica == codex_home.POLICY:
         try:
@@ -378,8 +530,17 @@ def run_reviewer(entry: dict, package: str, report: Path, timeout: int) -> dict:
                 "know how to apply. Register the reviewer again"
             ),
         }
+    else:
+        privado = Path(tempfile.mkdtemp(prefix="disensor-reviewer-"))
+        lanzamiento = codex_home.Launch(
+            argv=argv, env=None, cwd=privado,
+            cleanup=lambda: shutil.rmtree(privado, ignore_errors=True),
+        )
     try:
-        intento = _run_prepared(entry, lanzamiento, package, report, timeout)
+        intento = (
+            argv_refusal(entry, lanzamiento.argv, lanzamiento.env)
+            or _run_prepared(entry, lanzamiento, package, report, timeout)
+        )
     finally:
         lanzamiento.cleanup()
     intento.update(lanzamiento.observed)
@@ -647,6 +808,25 @@ def main_round(args) -> int:
         return UNDECIDABLE
 
 
+def _level_without_a_range(args, repo: Path) -> str:
+    cfg_path = canonical_repo_path(args.config, gitctx.repo_root(repo), "--config")
+    if args.base:
+        rev = gitctx.resolve_commit(args.base, repo)
+    else:
+        try:
+            rev = gitctx.resolve_commit("HEAD", repo)
+        except gitctx.GitError:
+            # Sin commits y con el arbol limpio no hay configuracion que leer.
+            return "B"
+    try:
+        config, _ = load_config_at(rev, cfg_path, repo)
+    except (json.JSONDecodeError, UnicodeDecodeError, GateFailure) as exc:
+        raise RoundError(
+            f"cannot read the criticality level from {cfg_path} at {rev[:12]}: {exc}"
+        ) from exc
+    return config.get("criticality_level", "B")
+
+
 def _round(args, repo: Path) -> int:
     # Un documento de material no entra al paquete de una compuerta diff, asi
     # que hashearlo pondria en el resultado, y de ahi en la declaracion, un
@@ -683,6 +863,17 @@ def _round(args, repo: Path) -> int:
         base, head, merge_base = ctx.base_oid, ctx.head_oid, ctx.merge_base
         target_tip = ctx.base_oid
         repository = gitctx.repository_identity(repo)
+        compromisos, diagnosticos = plan_commitments(ctx.new_paths, head, repo)
+        seguimiento = {
+            "evidence_directory": ctx.evidence_root,
+            "commitments": [c.anchor() for c in compromisos],
+            "commitment_diagnostics": [d.as_dict() for d in diagnosticos],
+        }
+        for d in diagnosticos:
+            estado(f"round: {d.path}: {d.detail}; its commitments do not reach the reviewer")
+        if compromisos:
+            estado(f"round: {len(compromisos)} commitment(s) of the plans of this pull request "
+                   "reach the reviewer")
     else:
         # Un plan o una decision de arquitectura no vive en el rango: el
         # disparador ahi es de quien conoce el impacto, y `round` orquesta.
@@ -693,6 +884,7 @@ def _round(args, repo: Path) -> int:
             raise RoundError(f"a {args.gate} gate needs --material")
         base = head = merge_base = target_tip = ""
         repository = gitctx.repository_identity(repo)
+        compromisos, seguimiento = [], None
 
     # --- Los destinos, antes de correr a nadie -------------------------------
     # Se miraban despues del bucle de revisores: un --report que ya existia o
@@ -713,12 +905,25 @@ def _round(args, repo: Path) -> int:
     # despues parecia mas flexible y tenia falsos negativos propios: un archivo
     # ya modificado que el revisor vuelve a tocar sigue diciendo "M", y un
     # directorio sin trackear cambia por dentro sin cambiar su linea.
+    # Una ronda de plan o de arquitectura no revisa commits, pero mide lo mismo:
+    # que el revisor no escribio. Una huella de contenido que tolerara un arbol
+    # sucio no ve una escritura dentro de un submodulo que ya estaba sucio.
     antes = tree_state(repo)
     if antes.strip():
+        if args.gate == "diff":
+            motivo = (
+                "A diff round reviews commits that already exist: commit or stash first"
+            )
+        else:
+            motivo = (
+                f"A {args.gate} round checks that the reviewer wrote nothing by comparing the "
+                "tree before and after, and only a clean tree makes that comparison mean "
+                "something: commit or stash first, and keep the material under review committed "
+                "or outside the repository"
+            )
         raise RoundError(
-            "the working tree is not clean. A diff round reviews commits that already exist: "
-            "commit or stash first. The runner never stashes on its own, because deciding what "
-            "to do with unfinished work is not its call"
+            f"the working tree is not clean. {motivo}. The runner never stashes on its own, "
+            "because deciding what to do with unfinished work is not its call"
         )
 
     # --- El material y el paquete canonico -----------------------------------
@@ -728,8 +933,17 @@ def _round(args, repo: Path) -> int:
     # correr a nadie: cada intento recibe este texto mas su entrega, asi que el
     # hash que va al resultado es el de los bytes que el revisor vio, y no el
     # de un brief que pudo cambiar en disco mientras el revisor trabajaba.
-    material_text = read_material(args.material) if args.material else None
+    try:
+        material_text = read_material(args.material) if args.material else None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RoundError(f"cannot read the material at {args.material}: {exc}") from exc
     brief = brief_text(args.gate)
+    vista = None
+    if args.gate == "diff":
+        try:
+            vista = diff_view(merge_base, head, repo)
+        except ValueError as exc:
+            raise RoundError(str(exc)) from exc
     canonical = canonical_pack_text(
         args.gate,
         repository=repository,
@@ -737,6 +951,8 @@ def _round(args, repo: Path) -> int:
         head=head or None,
         material_text=material_text,
         brief=brief,
+        binaries=vista.reference_binaries if vista else (),
+        commitments=tuple(compromisos),
     )
     hashes = {"prompt_hash": hash_of(brief), "pack_hash": pack_hash(canonical)}
     if material_text is not None:
@@ -754,7 +970,15 @@ def _round(args, repo: Path) -> int:
     # El nivel sale de la politica del DESTINO, la misma que el gate va a
     # aplicar, y no del archivo que hay en el working tree: leer el checkout
     # dejaria que la rama bajara su propio nivel para pasar su propio filtro.
-    nivel = ctx.config.get("criticality_level", "B") if args.gate == "diff" else "B"
+    # Un plan o una decision de arquitectura no tiene rango ni destino resuelto:
+    # su nivel sale de la configuracion en --base si se paso, y si no de la del
+    # commit que esta en el checkout. No es el control, que sigue siendo la
+    # regla sobre la declaracion: una rama que se baja el nivel solo paga una
+    # ronda que el nivel A no le va a admitir.
+    if args.gate == "diff":
+        nivel = ctx.config.get("criticality_level", "B")
+    else:
+        nivel = _level_without_a_range(args, repo)
     if nivel == "A":
         chain = [
             (e, ind) for e, ind in chain
@@ -782,8 +1006,32 @@ def _round(args, repo: Path) -> int:
             )
         return CHAIN_EXHAUSTED
 
+    # La variante con el diff adentro, para un revisor que no puede correr git
+    # (#152). Se arma antes de correr a nadie, como la otra, y solo si alguien
+    # de la cadena la va a recibir.
+    # Si los atributos del repositorio le tapan texto a un `git diff` comun,
+    # tambien el revisor agentico recibe el diff adentro.
+    todos_inline = bool(vista and vista.attributes_hide)
+    variantes = {"reference": (canonical, hashes, vista.reference_binaries if vista else ())}
+    if args.gate != "diff":
+        variantes = {"inline": (canonical, hashes, ())}
+    elif todos_inline or any(effective_material(e) == "inline" for e, _ in chain):
+        diff = gitctx.diff_bytes(merge_base, head, repo, ignore_attributes=vista.ignore_attributes)
+        texto, escapado = render_diff(diff)
+        con_diff = canonical_pack_text(
+            args.gate, repository=repository, base=merge_base, head=head, brief=brief,
+            diff_text=texto, diff_escaped=escapado, binaries=vista.inline_binaries,
+            attributes_hide=vista.attributes_hide, commitments=tuple(compromisos),
+        )
+        variantes["inline"] = (con_diff, {
+            "prompt_hash": hash_of(brief),
+            "pack_hash": pack_hash(con_diff),
+            "material_hash": material_hash(diff),
+        }, vista.inline_binaries)
+
     attempts = []
     usado = None
+    binarios = ()
     # Directorio privado y unico, fuera del repositorio: una ruta compartida
     # deja una carrera entre el chequeo de que no existe y su creacion, y un
     # informe dentro del repositorio ensuciaria el arbol que se esta midiendo.
@@ -812,24 +1060,17 @@ def _round(args, repo: Path) -> int:
                     # A quien le habla este texto es al que corre la ronda, que
                     # muchas veces es un agente: la decision es del dueño (#84).
                     "detail": (
-                        f"sending the material of {repository} to {entry.get('provider') or 'a third party'} "
+                        f"sending the material of {repository} to {effective_provider(entry) or 'a third party'} "
                         "was not authorised. That is the owner's decision; they authorise it with: "
                         f"disensor reviewer consent {entry['id']}"
                     ),
                 })
                 continue
-            # Como se dio el consentimiento que autoriza este envio (#84): a la
-            # vista de quien corre la ronda, que muchas veces es un agente que
-            # se lo cuenta al dueño, y en el intento, bajo `observed`, para que
-            # el resultado y la declaracion lo lleven. Un revisor local no
-            # necesita ninguno, y su intento no trae la clave.
-            consentimiento = None
-            if entry.get("egress") != "local":
-                consentimiento = consent_record(entry, repository)
-                estado(
-                    f"round: consent for {entry['id']} to receive the material of {repository}: "
-                    f"{describe_consent(consentimiento)}"
-                )
+            entrega = (
+                "reference"
+                if args.gate == "diff" and effective_material(entry) == "agentic" and not todos_inline
+                else "inline"
+            )
             candidato = Path(tmp) / f"report-{numero}-{entry['id']}.md"
             # El revisor corre desde un directorio temporal y solo sabe donde
             # esta el codigo por este texto: la ruta local del checkout viaja
@@ -841,16 +1082,38 @@ def _round(args, repo: Path) -> int:
             # entrada ya paso por effective_hardening): para una entrada que
             # copio el argv, o que nunca vino del catalogo, seria falsa (#91).
             paquete = deliver(
-                canonical, checkout=str(repo), report=str(candidato),
+                variantes[entrega][0], checkout=str(repo), report=str(candidato),
                 instructions_disabled=(entry.get("hardening") == "verified"),
             )
+            # Los compromisos viajan adentro del paquete aunque el diff vaya por referencia.
+            medir = entrega == "inline" or (compromisos and inline_limit(entry) is not None)
+            rechazo = inline_refusal(entry, paquete) if medir else None
+            if rechazo is not None:
+                rechazo.update(independence=independence, material=entrega)
+                attempts.append(rechazo)
+                continue
+            # Como se dio el consentimiento que autoriza este envio (#84): a la
+            # vista de quien corre la ronda, que muchas veces es un agente que
+            # se lo cuenta al dueño, y en el intento, bajo `observed`, para que
+            # el resultado y la declaracion lo lleven. Un revisor local no
+            # necesita ninguno, y su intento no trae la clave.
+            consentimiento = None
+            if effective_egress(entry) != "local":
+                consentimiento = consent_record(entry, repository)
+                estado(
+                    f"round: consent for {entry['id']} to receive the material of {repository}: "
+                    f"{describe_consent(consentimiento)}"
+                )
             intento = run_reviewer(entry, paquete, candidato, args.timeout)
             intento["independence"] = independence
+            intento["material"] = entrega
             if consentimiento is not None:
                 intento["consent"] = consentimiento
             attempts.append(intento)
             if intento["outcome"] == "ok":
                 usado = (entry, independence)
+                hashes = variantes[entrega][1]
+                binarios = variantes[entrega][2]
                 report = candidato
                 break
 
@@ -877,13 +1140,14 @@ def _round(args, repo: Path) -> int:
     if usado is None:
         resultado = _result(
             args, repository, base, head, merge_base, target_tip, hashes, None, None, attempts,
+            followup=seguimiento,
         )
     else:
         entry, independence = usado
         resultado = _result(
             args, repository, base, head, merge_base, target_tip,
             hashes, entry, independence, attempts, report_path=destino,
-            report_digest=file_hash(destino),
+            report_digest=file_hash(destino), binaries=binarios, followup=seguimiento,
         )
 
     # El resultado a un archivo se escribe ANTES del ultimo chequeo del arbol,
@@ -924,6 +1188,9 @@ def _round(args, repo: Path) -> int:
 
     if usado is None:
         sin_permiso = [a for a in attempts if a["outcome"] == "no_consent"]
+        sin_lugar = [
+            a for a in attempts if a["outcome"] in ("inline_limit_unset", "material_too_large")
+        ]
         if sin_permiso:
             estado(
                 "round: no reviewer ran because sending this repository's material was not "
@@ -932,7 +1199,15 @@ def _round(args, repo: Path) -> int:
                 "reviewer, whose material never leaves the machine. An agent stops here and "
                 "asks them."
             )
-        else:
+        if sin_lugar:
+            for a in sin_lugar:
+                estado(f"round: {a['id']} was skipped before receiving anything: {a['detail']}")
+            estado(
+                "round: no reviewer could take the material whole, and none gets part of it. "
+                "Set --max-inline-bytes where the model's context allows it, split the change, "
+                "or register a reviewer that reads the range with git itself."
+            )
+        if not sin_permiso and not sin_lugar:
             estado("round: every registered reviewer failed. See the attempts in the result.")
         return CHAIN_EXHAUSTED
 
@@ -941,11 +1216,26 @@ def _round(args, repo: Path) -> int:
         f"hardening {entry.get('hardening', 'unverified')}). Report at {destino}"
     )
     if independence != "cross_family":
-        estado(
-            "round: DEGRADED MODE. No reviewer from another family was available, so the errors "
-            "the reviewer shares with the generator were not covered. The declaration has to say "
-            "so: independence, fallback_reason and a reviewer_correlation residue item."
-        )
+        salteados = [
+            a for a in attempts
+            if a.get("independence") == "cross_family" and a["outcome"] in SKIPPED_WITHIN_REACH
+        ]
+        if salteados:
+            estado(
+                "round: DEGRADED MODE. A reviewer from another family is registered and was "
+                "skipped, so the errors the reviewer shares with the generator were not covered. "
+                "The declaration has to say so: independence, fallback_reason and a "
+                "reviewer_correlation residue item."
+            )
+            for a in salteados:
+                estado(f"round: {a['id']} was skipped ({a['outcome']}). {_within_reach(a)}")
+        else:
+            estado(
+                "round: DEGRADED MODE. No reviewer from another family was available, so the "
+                "errors the reviewer shares with the generator were not covered. The declaration "
+                "has to say so: independence, fallback_reason and a reviewer_correlation residue "
+                "item."
+            )
     # El modelo del generador es lo unico con que la ronda separa el mismo
     # modelo de otro de la misma familia (`independence_of`). Sin el, registra
     # la menor independencia, que no afirma de mas (#79), y lo dice: si el
@@ -979,7 +1269,8 @@ def _round(args, repo: Path) -> int:
 
 def _result(
     args, repository, base, head, merge_base, target_tip, hashes,
-    entry, independence, attempts, report_path=None, report_digest=None,
+    entry, independence, attempts, report_path=None, report_digest=None, binaries=(),
+    followup=None,
 ) -> dict:
     """What the runner saw, separated from what it was told.
 
@@ -1008,6 +1299,14 @@ def _result(
             "attempts": attempts,
             "report_path": str(report_path) if report_path else None,
             "report_hash": report_digest,
+            "binary_files": [
+                {
+                    "status": b.status, "old_path": b.old_path, "new_path": b.new_path,
+                    "old_oid": b.old_oid, "new_oid": b.new_oid, "binary_content": b.binary_content,
+                }
+                for b in binaries
+            ],
+            **(followup or {}),
             "tree_unchanged": True,
             "tree_check": (
                 "git status before and after the run, with untracked files and submodules. "
@@ -1052,6 +1351,17 @@ def estado(*args, **kwargs) -> None:
     """
     kwargs.setdefault("file", sys.stderr)
     print(*args, **kwargs)
+
+
+def _within_reach(attempt: dict) -> str:
+    if attempt["outcome"] == "no_consent":
+        return (
+            "Sending it this repository's material is the owner's decision; they authorise it "
+            f"with `disensor reviewer consent {attempt['id']}`."
+        )
+    if attempt["outcome"] == "not_authenticated":
+        return f"The owner signs it in once with `disensor reviewer login {attempt['id']}`."
+    return "It gets no material inside its package until registered with --max-inline-bytes N."
 
 
 def _paid_for(destino: Path) -> str:

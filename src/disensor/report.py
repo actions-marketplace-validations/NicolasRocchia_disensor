@@ -31,7 +31,9 @@ import html
 import json
 import os
 import re
+import stat
 import sys
+import tempfile
 import webbrowser
 from collections import Counter
 from dataclasses import dataclass
@@ -41,6 +43,8 @@ from pathlib import Path, PurePosixPath
 from typing import Iterable
 
 from . import __version__, gitctx
+from .render import is_link
+from .rules import applies_from, parse_date_time
 
 DEFAULT_DIRECTORY = ".residue"
 DEFAULT_OUT = "informe-residuo.html"
@@ -85,7 +89,13 @@ QUEUE = [
      "huecos de ejecución que piden atención humana"),
     ("gap:third_party_no_test_environment", "No se pudo ejecutar: tercero sin entorno de prueba",
      "huecos de ejecución que piden atención humana"),
+    ("gap:unobservable_before_release", "No se pudo ejecutar: no se observa antes de la release",
+     "huecos de ejecución que piden atención humana"),
+    ("gap:reviewer_confinement", "No se pudo ejecutar: lo impidió el confinamiento del revisor",
+     "huecos de ejecución que piden atención humana"),
     ("gap:other", "No se pudo ejecutar: otro motivo", "huecos de ejecución que piden atención humana"),
+    ("gap:commitment_unanswered", "No se pudo ejecutar: compromiso del plan sin respuesta",
+     "compromisos de un plan que la ronda de diff no contestó"),
     ("gap:unstated", "No se pudo ejecutar: motivo no declarado",
      "huecos sin motivo, o con uno que este informe no conoce"),
     ("reviewer", "Sobre el revisor",
@@ -131,7 +141,10 @@ CLASS_NAME = {
 GAP_REASON_NAME = {
     "environment_not_reproducible": "entorno no reproducible",
     "third_party_no_test_environment": "tercero sin entorno de prueba",
+    "unobservable_before_release": "no se observa antes de la release",
+    "reviewer_confinement": "lo impidió el confinamiento del revisor",
     "other": "otro motivo",
+    "commitment_unanswered": "compromiso del plan sin respuesta",
 }
 AGAINST_NAME = {
     "repository": "el repositorio",
@@ -143,6 +156,7 @@ FIX_TYPE_NAME = {
     "diff_gate": "compuerta de diff",
     "specific_test": "test específico",
     "pending_in_diff_gate": "pendiente en la compuerta de diff",
+    "closed_in_plan": "cerrado en el plan",
 }
 GATE_NAME = {"plan": "plan", "diff": "diff", "architecture": "arquitectura"}
 CONFINEMENT_NAME = {
@@ -165,6 +179,7 @@ VERSION_NOTE = {
     "residue/v0.2": "casi sin ubicaciones; sin independencia ni endurecimiento del revisor",
     "residue/v0.3": "sin independencia ni endurecimiento del revisor",
     "residue/v0.4": "completa",
+    "residue/v0.5": "completa",
 }
 UNKNOWN_VERSION_NOTE = "versión que este informe no conoce: se muestra lo que trae"
 
@@ -173,7 +188,6 @@ UNKNOWN_VERSION_NOTE = "versión que este informe no conoce: se muestra lo que t
 # prose with commas: the map by file is approximate by construction.
 _PATH_PART = re.compile(r"^[\w./\\-]+$")
 _MARKER = re.compile(r"@@([A-Z_]+)@@")
-_SCHEME = re.compile(r"^https?://")
 
 
 # ---------------------------------------------------------------------------
@@ -202,7 +216,7 @@ def parse_created(raw) -> tuple[datetime | None, bool]:
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError:
-        return None, False
+        return parse_date_time(text), False
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc), True
     return parsed, False
@@ -242,6 +256,10 @@ def split_location(raw) -> list[str]:
 def _sort_key(d: dict) -> tuple[float, str]:
     when = d["date"].timestamp() if d["date"] else float("-inf")
     return (when, d["event_id"])
+
+
+def _pairs(raw) -> list[tuple[str, str]]:
+    return [(str(p.get("plan_event") or ""), str(p.get("finding") or "")) for p in raw or []]
 
 
 def normalize(name: str, raw: dict) -> dict:
@@ -307,6 +325,7 @@ def normalize(name: str, raw: dict) -> dict:
             "debt_id": f.get("debt_id"),
             "evidence_link": evidence.get("link") if isinstance(evidence, dict) else None,
             "evidence_hash": evidence.get("hash") if isinstance(evidence, dict) else None,
+            "plan_origin": _pairs(f.get("plan_origin")),
         })
 
     items = []
@@ -321,10 +340,12 @@ def normalize(name: str, raw: dict) -> dict:
             "refutation_type": it.get("refutation_type"),
             "attention": bool(it.get("requires_human_attention")),
             "description": it.get("description"),
+            "description_hash": it.get("description_hash"),
             "finding_ref": it.get("finding_ref"),
             "reviewer_ref": it.get("reviewer_ref"),
             "evidence_link": evidence.get("link") if isinstance(evidence, dict) else None,
             "lead": acceptance.get("lead") if isinstance(acceptance, dict) else None,
+            "plan_origin": _pairs(it.get("plan_origin")),
         })
 
     counts = metrics.get("counts") or {}
@@ -360,6 +381,9 @@ def normalize(name: str, raw: dict) -> dict:
         "counts": counts if isinstance(counts, dict) else {},
         "extensions": bool(raw.get("extensions")),
         "consent": _round_consent(raw),
+        "followups": [{"pair": (str(row.get("plan_event") or ""), str(row.get("finding") or "")),
+                       "outcome": str(row.get("outcome") or ""), "cause": row.get("cause")}
+                      for row in raw.get("plan_followups") or []],
     }
     # Back references: the open view and the cases list rows without their
     # declaration, and a row has to say where it came from.
@@ -434,17 +458,15 @@ def read_tree(rev: str, evidence_root: str, repo: Path) -> tuple[list[dict], lis
     What the gate hook uses: the same objects the gate just judged, never the
     working tree and never the synthetic merge commit a CI checkout leaves.
     """
-    depth = len(PurePosixPath(evidence_root).parts) + 1
+    from .gate import evidence_files  # gate imports this module
     pairs: list[tuple[str, str]] = []
     unreadable: list[Unreadable] = []
-    for path in gitctx.list_tree(rev, evidence_root, repo):
-        pure = PurePosixPath(path)
-        if not path.endswith(".json") or len(pure.parts) != depth:
-            continue
+    for _oid, path in evidence_files(rev, evidence_root, repo):
+        name = PurePosixPath(path).name
         try:
-            pairs.append((pure.name, gitctx.show_text(rev, path, repo)))
+            pairs.append((name, gitctx.show_text(rev, path, repo)))
         except (gitctx.GitError, UnicodeDecodeError) as exc:
-            unreadable.append(Unreadable(pure.name, f"cannot read at {rev[:7]} ({exc})"))
+            unreadable.append(Unreadable(name, f"cannot read at {rev[:7]} ({exc})"))
     declarations, more = read_declarations(pairs)
     return declarations, sorted(unreadable + more, key=lambda u: u.file)
 
@@ -466,6 +488,7 @@ class Model:
     counts: dict
     by_file: list
     without_location: int
+    without_location_v02: int
     minimized: int
     by_day: list
     unit: str                  # day, week, month, year or sparse
@@ -479,6 +502,7 @@ class Model:
     versions: list
     first: datetime | None
     last: datetime | None
+    followups: dict            # (plan event, finding) -> [(outcome, cause, diff declaration)]
 
 
 def _chronological(rows: list) -> list:
@@ -486,8 +510,8 @@ def _chronological(rows: list) -> list:
 
 
 # The time series never materialises more than this many buckets. A single
-# schema-valid `created_at` in year 9999 (the validator checks no format, and
-# the report reads without validating) used to turn a green gate into an
+# `created_at` in year 9999 (a date-time the validator accepts, and the report
+# reads without validating anyway) used to turn a green gate into an
 # allocation of millions of day records; the unit grows with the span instead.
 MAX_BUCKETS = 400
 UNIT_NAME = {"day": "día", "week": "semana", "month": "mes", "year": "año", "sparse": "día"}
@@ -614,12 +638,21 @@ def _health(declarations: list[dict]) -> dict:
         "events": len(declarations),
         "cross_family": sum(1 for d in independence if every(d, lambda r: r["independence"] == "cross_family")),
         "independence_declared": len(independence),
+        "independence_missing_in": _versions_without(declarations, independence),
         "hardening_verified": sum(1 for d in hardening if every(d, lambda r: r["hardening"] == "verified")),
         "hardening_declared": len(hardening),
+        "hardening_missing_in": _versions_without(declarations, hardening),
         "confinement_verified": sum(1 for d in declarations if every(d, lambda r: r["confinement_verified"] is True)),
         "arbiter": sum(1 for d in declarations if d["arbiter"]),
         "absence": sum(1 for d in declarations if d["absence"]),
     }
+
+
+def _versions_without(declarations: list[dict], declaring: list[dict]) -> list[str]:
+    known = {id(d) for d in declaring}
+    return sorted({
+        d["schema"].replace("residue/", "") for d in declarations if id(d) not in known
+    })
 
 
 def aggregate(declarations: list[dict], unreadable: list[Unreadable]) -> Model:
@@ -652,6 +685,9 @@ def aggregate(declarations: list[dict], unreadable: list[Unreadable]) -> Model:
     by_file = Counter(name for f in findings for name in f["files"])
     top_files = sorted(by_file.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
     without_location = sum(1 for f in findings if not f["location"])
+    without_location_v02 = sum(
+        1 for f in findings if not f["location"] and f["decl"]["schema"].endswith("v0.2")
+    )
     minimized = sum(1 for d in declarations if d["profile"] == "minimized")
 
     dated = [d for d in declarations if d["date"]]
@@ -677,6 +713,11 @@ def aggregate(declarations: list[dict], unreadable: list[Unreadable]) -> Model:
     version_rows = [(schema, n, VERSION_NOTE.get(schema, UNKNOWN_VERSION_NOTE))
                     for schema, n in sorted(versions.items())]
 
+    followups: dict = {}
+    for d in declarations:
+        for row in d["followups"]:
+            followups.setdefault(row["pair"], []).append((row["outcome"], row["cause"], d))
+
     dates = sorted(d["date"] for d in dated)
     return Model(
         declarations=declarations,
@@ -691,6 +732,7 @@ def aggregate(declarations: list[dict], unreadable: list[Unreadable]) -> Model:
         counts=dict(counts),
         by_file=top_files,
         without_location=without_location,
+        without_location_v02=without_location_v02,
         minimized=minimized,
         by_day=by_day,
         unit=unit,
@@ -704,6 +746,7 @@ def aggregate(declarations: list[dict], unreadable: list[Unreadable]) -> Model:
         versions=version_rows,
         first=dates[0] if dates else None,
         last=dates[-1] if dates else None,
+        followups=followups,
     )
 
 
@@ -729,9 +772,23 @@ def _short(text, limit: int) -> str:
 def _link(url, text=None) -> str:
     """An anchor only for http(s); anything else is text. Opened on click, never loaded."""
     text = url if text is None else text
-    if isinstance(url, str) and _SCHEME.match(url):
+    if isinstance(url, str) and is_link(url):
         return f'<a href="{E(url)}" rel="noopener">{E(text)}</a>'
     return E(text)
+
+
+ISSUES = "https://github.com/NicolasRocchia/disensor/issues"
+
+
+def _issue(*numbers: int) -> str:
+    """An issue of disensor, linked by its full address.
+
+    The page is read inside any repository, where a bare `#66` names
+    whatever issue that repository has under the number.
+    """
+    links = [_link(f"{ISSUES}/{n}", f"#{n}") for n in numbers]
+    listed = " y ".join([", ".join(links[:-1]), links[-1]]) if len(links) > 1 else links[0]
+    return f"{'issues' if len(links) > 1 else 'issue'} {listed} de disensor"
 
 
 def _fmt_date(d: dict) -> str:
@@ -786,6 +843,9 @@ def _item_row(it: dict, model: Model, index: int | None = None) -> str:
         extra = " · " + ("interpretativa" if it["refutation_type"] == "interpretive" else "verificable")
     if it["description"]:
         text = f'<div class="txt">{E(it["description"])}</div>'
+    elif it["description_hash"]:
+        text = ('<div class="txt mudo">Descripción guardada aparte, por el perfil minimizado: '
+                f'<span class="ruta">{E(it["description_hash"])}</span></div>')
     else:
         text = ('<div class="txt mudo">Sin descripción: perfil minimizado. Quedan la clase, la atención '
                 'humana y de qué declaración salió.</div>')
@@ -800,6 +860,8 @@ def _item_row(it: dict, model: Model, index: int | None = None) -> str:
         "<span>sin evidencia posterior de cierre</span>" if in_open else "",
         _decl_ref(d) if in_open else "",
         f"<span>hallazgo {E(it['finding_ref'])}</span>" if it["finding_ref"] else "",
+        f"<span>compromisos {E(', '.join(_pair_name(p) for p in it['plan_origin']))}</span>"
+        if it["plan_origin"] else "",
         f"<span>revisor {E(it['reviewer_ref'])}</span>" if it["reviewer_ref"] else "",
         f"<span>{_link(it['evidence_link'], 'evidencia')}</span>" if it["evidence_link"] else "",
         f"<span>aceptado por {E(it['lead'])}</span>" if it["lead"] else "",
@@ -954,7 +1016,7 @@ def render_open(model: Model) -> str:
     <div class="nota"><b>El artefacto no registra cierres.</b> Una deuda anotada hace un mes y una de ayer se ven
       igual, porque nada en el formato dice que algo se saldó después. Lo que sigue es lo declarado abierto en su
       momento, sin evidencia posterior de cierre; no una lista de pendientes vigentes. Es un hueco conocido del
-      esquema (issue #6), y este informe existe en parte para hacerlo visible.</div>
+      esquema ({_issue(66)}), y este informe existe en parte para hacerlo visible.</div>
     {_now(model)}
     <div class="tools">
       <div class="conmutador" role="group" aria-label="Orden de la lista">
@@ -994,7 +1056,53 @@ def _consent_text(c: dict) -> str:
     return texto
 
 
-def _finding_block(f: dict) -> str:
+FOLLOWUP_NAME = {
+    "confirmed": "confirmado por la ronda de diff",
+    "finding": "llevado a un hallazgo del diff",
+    "unanswered": "sin respuesta del diff",
+}
+FOLLOWUP_PRECEDENCE = ("unanswered", "finding", "confirmed")
+CAUSE_NAME = {
+    "not_answered": "la ronda no lo contestó",
+    "not_delivered": "no llegó a la ronda",
+    "changed_after_round": "cambió después de la ronda",
+}
+
+
+def _pair_name(pair: tuple[str, str]) -> str:
+    return f"{pair[1]} del plan {pair[0][:8]}"
+
+
+def _is_commitment(f: dict) -> bool:
+    d = f["decl"]
+    return (d["gate"] == "plan" and applies_from(d["schema"], "residue/v0.5")
+            and f["state"] == "incorporated" and f["fix_type"] != "closed_in_plan")
+
+
+def _followup_text(pair: tuple[str, str], model: Model) -> str:
+    answers = model.followups.get(pair) or []
+    if not answers:
+        return "sin seguimiento en estas declaraciones"
+    outcome, cause, d = min(answers, key=lambda a: FOLLOWUP_PRECEDENCE.index(a[0])
+                            if a[0] in FOLLOWUP_PRECEDENCE else len(FOLLOWUP_PRECEDENCE))
+    text = FOLLOWUP_NAME.get(outcome, outcome)
+    if cause:
+        text += f": {CAUSE_NAME.get(cause, cause)}"
+    return f"{text} ({d['event_id'][:8]})"
+
+
+def _followup_block(d: dict) -> str:
+    rows = []
+    for outcome in reversed(FOLLOWUP_PRECEDENCE):
+        pairs = [r for r in d["followups"] if r["outcome"] == outcome]
+        if pairs:
+            listed = ", ".join(_pair_name(r["pair"]) + (f" ({CAUSE_NAME.get(r['cause'], r['cause'])})"
+                                                         if r["cause"] else "") for r in pairs)
+            rows.append(f'<div class="campo"><b>{E(FOLLOWUP_NAME[outcome])}</b>{E(listed)}</div>')
+    return '<h4 class="sub">Seguimiento de los planes</h4>' + "".join(rows) if rows else ""
+
+
+def _finding_block(f: dict, followup: str | None = None) -> str:
     d = f["decl"]
     is_open = f["state"] not in CLOSED_STATES
     title = (f'<h4>{E(f["title"])}</h4>' if f["title"]
@@ -1030,6 +1138,11 @@ def _finding_block(f: dict) -> str:
         fields.append(f'<div class="campo"><b>evidencia</b>{_link(f["evidence_link"])}</div>')
     if f["evidence_hash"]:
         fields.append(f'<div class="campo"><b>evidencia (hash)</b><span class="ruta">{E(f["evidence_hash"])}</span></div>')
+    if f["plan_origin"]:
+        fields.append(f'<div class="campo"><b>compromiso de origen</b>'
+                      f'{E(", ".join(_pair_name(p) for p in f["plan_origin"]))}</div>')
+    if followup:
+        fields.append(f'<div class="campo"><b>seguimiento</b>{E(followup)}</div>')
     return (f'<div class="halla"><div class="cab"><span class="id">{E(f["id"])}</span>{_meter(f["severity"])}'
             f'{title}<span class="etq{" abierto" if is_open else ""}">{E(STATE_NAME.get(f["state"], f["state"]))}</span>'
             f'</div>{where}{body}{"".join(fields)}</div>')
@@ -1047,7 +1160,8 @@ def _search_text(d: dict) -> str:
 
 def _declaration_block(d: dict, model: Model) -> str:
     attention = sum(1 for it in d["items"] if it["attention"])
-    closed = [f for f in d["findings"] if f["state"] in CLOSED_STATES]
+    commitments = [f for f in d["findings"] if _is_commitment(f)]
+    closed = [f for f in d["findings"] if f["state"] in CLOSED_STATES and f not in commitments]
     alive = [f for f in d["findings"] if f["state"] not in CLOSED_STATES]
     total = d["counts"].get("total_findings")
     total = total if isinstance(total, int) else len(d["findings"])
@@ -1077,7 +1191,7 @@ def _declaration_block(d: dict, model: Model) -> str:
         ("Commit", E(d["head"][:10]) + (f' <span class="mudo">sobre</span> {E(d["base"][:10])}' if d["base"] else "")),
     ]
     if d["pr"]:
-        ficha.append(("PR", _link(d["pr"], re.sub(r"^https?://(www\.)?github\.com/", "", d["pr"]))))
+        ficha.append(("PR", _link(d["pr"], re.sub(r"^https?://(www\.)?github\.com/", "", d["pr"], flags=re.IGNORECASE))))
     ficha.append(("Repositorio", _short(d["repository"], 40)))
     profile = E(d["profile"])
     if d["profile"] == "minimized":
@@ -1089,17 +1203,24 @@ def _declaration_block(d: dict, model: Model) -> str:
     ficha_html = "".join(f"<div><dt>{E(k)}</dt><dd>{v}</dd></div>" for k, v in ficha)
 
     if d["absence"]:
-        residue = f'<p class="ausencia">{E(d["declaration"] or "")}</p>'
+        residue = f'<p class="ausencia">{E(d["declaration"] or "")}</p>' + "".join(
+            _item_row(it, model) for it in d["items"]
+        )
     else:
         residue = "".join(_item_row(it, model) for it in d["items"]) or '<div class="vacio">Sin ítems.</div>'
     alive_html = ""
     if alive:
         alive_html = '<h4 class="sub">Hallazgos que no cerraron</h4>' + "".join(_finding_block(f) for f in alive)
+    commitments_html = ""
+    if commitments:
+        commitments_html = ('<h4 class="sub">Compromisos para el diff del mismo PR</h4>' + "".join(
+            _finding_block(f, _followup_text((d["event_id"], f["id"]), model)) for f in commitments))
     closed_html = ""
     if closed:
         incorporated = sum(1 for f in closed if f["state"] == "incorporated")
+        how = "cerrados en el plan" if d["gate"] == "plan" and applies_from(d["schema"], "residue/v0.5") else "incorporados"
         closed_html = (f'<details class="cerrados"><summary>{len(closed)} hallazgos cerrados por el ciclo '
-                       f'({incorporated} incorporados, {len(closed) - incorporated} refutados verificables): '
+                       f'({incorporated} {how}, {len(closed) - incorporated} refutados verificables): '
                        f'mostrar</summary>{"".join(_finding_block(f) for f in closed)}</details>')
     return (
         f'<details class="decl{" abierta" if attention else ""}" id="d-{E(d["event_id"])}" '
@@ -1109,7 +1230,8 @@ def _declaration_block(d: dict, model: Model) -> str:
         f'<span class="resumen">{summary} {_latest_tag(d, model)}</span>'
         f'<span class="cifras">{total} hallazgos · {E(d["schema"].replace("residue/", ""))}</span></summary>'
         f'<div class="detalle"><dl class="ficha">{ficha_html}</dl>'
-        f'<h4 class="sub">Residuo</h4>{residue}{alive_html}{closed_html}</div></details>'
+        f'<h4 class="sub">Residuo</h4>{residue}{_followup_block(d)}{alive_html}{commitments_html}'
+        f'{closed_html}</div></details>'
     )
 
 
@@ -1199,8 +1321,8 @@ def render_corpus(model: Model) -> str:
     n = len(model.declarations)
     if model.minimized:
         location_note = " (el perfil minimizado no la lleva por diseño)"
-    elif model.without_location:
-        location_note = " (casi todos de v0.2, que no la traía)"
+    elif model.without_location_v02:
+        location_note = f" ({model.without_location_v02} de v0.2, que no la traía)"
     else:
         location_note = ""
     files_html = _file_bars(model.by_file) if model.by_file else (
@@ -1362,15 +1484,16 @@ def _board_health(h: dict) -> str:
     if not n:
         return '<div class="vacio">Sin declaraciones.</div>'
 
-    def missing(declared: int) -> str:
+    def missing(declared: int, versions: list[str]) -> str:
         k = n - declared
         if not k:
             return "todas las declaraciones lo traen"
-        return f'{k} {"declaración no trae" if k == 1 else "declaraciones no traen"} el campo (v0.2 y v0.3)'
+        where = " y ".join([", ".join(versions[:-1]), versions[-1]] if len(versions) > 1 else versions)
+        return f'{k} {"declaración no trae" if k == 1 else "declaraciones no traen"} el campo ({where})'
 
     return "".join([
-        _gauge("Revisor de otra familia", missing(h["independence_declared"]), h["cross_family"], h["independence_declared"]),
-        _gauge("Endurecimiento del revisor verificado", missing(h["hardening_declared"]), h["hardening_verified"], h["hardening_declared"]),
+        _gauge("Revisor de otra familia", missing(h["independence_declared"], h["independence_missing_in"]), h["cross_family"], h["independence_declared"]),
+        _gauge("Endurecimiento del revisor verificado", missing(h["hardening_declared"], h["hardening_missing_in"]), h["hardening_verified"], h["hardening_declared"]),
         _gauge("Confinamiento verificado", "git status limpio después de la ronda", h["confinement_verified"], n),
         _gauge("Árbitro humano presente", "", h["arbiter"], n),
         _gauge("Ausencia de residuo declarada", "eventos sin ítems, con declaración expresa", h["absence"], n),
@@ -1527,7 +1650,7 @@ def render_board(model: Model, coverage=None) -> str:
     decisions_note = (f"La más vieja, declarada el {E(_fmt_date(oldest))}{_age_span(oldest)}."
                       if oldest else "Ninguna escalación sin decisión.")
     k = len(debts)
-    with_link = sum(1 for f in debts if f["debt_id"] and _SCHEME.match(str(f["debt_id"])))
+    with_link = sum(1 for f in debts if f["debt_id"] and is_link(str(f["debt_id"])))
     debts_note = ("Sin evidencia de pago. " + (f"{with_link} con enlace, {k - with_link} con etiqueta a mano."
                                               if k else "Ninguna registrada."))
     g = model.gaps_total
@@ -1552,7 +1675,7 @@ def render_board(model: Model, coverage=None) -> str:
     </div>
     <div class="nota fuerte"><b>El artefacto no registra cierres.</b> Todo lo listado abajo está declarado abierto en su
       momento, sin evidencia posterior de cierre: una deuda saldada fuera del registro sigue figurando, y esta vista no
-      puede saberlo. No es una lista de pendientes vigentes. Es un hueco conocido del esquema (issue #66).</div>
+      puede saberlo. No es una lista de pendientes vigentes. Es un hueco conocido del esquema ({_issue(66)}).</div>
     <div class="rejilla">
       <section class="panel p-7">
         <div class="panel-cab"><h3>Decisiones esperando</h3><span class="c">{n}</span></div>
@@ -1591,7 +1714,7 @@ def render_board(model: Model, coverage=None) -> str:
     <div class="rejilla">
       <section class="panel p-6">
         <div class="panel-cab"><h3>Huecos de ejecución por motivo</h3><span class="c">{g}</span></div>
-        <p class="ayuda">Todo lo que ninguna ronda pudo arbitrar por ejecución, con y sin atención humana. Con tres motivos en el vocabulario, "otro" se lleva casi todo y la recurrencia queda en el texto libre, donde ningún programa la lee (issues #51 a #53).</p>
+        <p class="ayuda">Todo lo que ninguna ronda pudo arbitrar por ejecución, con y sin atención humana. Con tres motivos en el vocabulario, "otro" se lleva casi todo y la recurrencia queda en el texto libre, donde ningún programa la lee ({_issue(51, 52, 53)}).</p>
         {_board_gaps(model.gaps_by_reason, g)}
       </section>
       <section class="panel p-6">
@@ -1599,10 +1722,10 @@ def render_board(model: Model, coverage=None) -> str:
         <p class="ayuda">Todo lo de arriba sale de los campos declarados y de los objetos git de la rama. Lo que quien coordina pregunta después necesita esquema o está fuera del registro.</p>
         <div class="tabla-scroll"><table><thead><tr><th>Pregunta</th><th>Qué falta</th></tr></thead><tbody>
           <tr><td><div class="tit">Quién tiene que decidir cada escalación</div></td><td class="txt">Un dueño por ítem. Hoy solo el registro de riesgo y la aceptación de nivel A nombran a alguien.</td></tr>
-          <tr><td><div class="tit">Cuándo se cerró, cuánto tardó</div></td><td class="txt">El cierre declarado (issue #66). Sin eso, todo envejece para siempre y la vista no distingue lo saldado de lo olvidado.</td></tr>
-          <tr><td><div class="tit">Qué brecha se repite</div></td><td class="txt">Motivos de hueco más finos (issues #51 a #53) y el límite permanente marcado al abrir.</td></tr>
-          <tr><td><div class="tit">Si el gate corrió en cada merge</div></td><td class="txt">El repositorio no guarda el veredicto de una corrida, y una declaración anclada no lo prueba. Lo garantiza el required check de la plataforma, y lo verifica el muestreo (issue #96).</td></tr>
-          <tr><td><div class="tit">Si lo declarado es lo que pasó</div></td><td class="txt">El muestreo humano de eventos mergeados (issue #96). Esta vista muestra la declaración, no la verdad.</td></tr>
+          <tr><td><div class="tit">Cuándo se cerró, cuánto tardó</div></td><td class="txt">El cierre declarado ({_issue(66)}). Sin eso, todo envejece para siempre y la vista no distingue lo saldado de lo olvidado.</td></tr>
+          <tr><td><div class="tit">Qué brecha se repite</div></td><td class="txt">Motivos de hueco más finos ({_issue(51, 52, 53)}) y el límite permanente marcado al abrir.</td></tr>
+          <tr><td><div class="tit">Si el gate corrió en cada merge</div></td><td class="txt">El repositorio no guarda el veredicto de una corrida, y una declaración anclada no lo prueba. Lo garantiza el required check de la plataforma, y lo verifica el muestreo ({_issue(96)}).</td></tr>
+          <tr><td><div class="tit">Si lo declarado es lo que pasó</div></td><td class="txt">El muestreo humano de eventos mergeados ({_issue(96)}). Esta vista muestra la declaración, no la verdad.</td></tr>
         </tbody></table></div>
       </section>
     </div>"""
@@ -1731,15 +1854,39 @@ def write_html(out: Path, page: str) -> None:
     Written next to the destination and moved into place, so a write that
     fails halfway (disk full, interruption) leaves the previous report intact
     instead of a truncated file that is neither the old one nor the new one.
+    The file next to it is a new one with a name of its own: a fixed name could
+    already be there as a link, and writing through it overwrote what it points to.
     """
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(out.name + ".tmp")
+    data = page.replace("\r\n", "\n").encode("utf-8")
+    modo = report_mode(out)
+    fd, tmp = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=out.parent)
     try:
-        tmp.write_bytes(page.replace("\r\n", "\n").encode("utf-8"))
+        if os.name != "nt":
+            os.fchmod(fd, modo)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
         os.replace(tmp, out)
-    finally:
-        if tmp.exists():
-            tmp.unlink()
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def report_mode(out: Path) -> int:
+    # mkstemp crea con 0600: sin esto, regenerar un informe que leia un
+    # servidor u otro usuario lo dejaba ilegible para ellos.
+    try:
+        actual = os.lstat(out)
+    except FileNotFoundError:
+        actual = None
+    if actual is not None and stat.S_ISREG(actual.st_mode):
+        return stat.S_IMODE(actual.st_mode)
+    mascara = os.umask(0)
+    os.umask(mascara)
+    return 0o666 & ~mascara
 
 
 def summary_line(declarations: list[dict], unreadable: list[Unreadable], out: Path, prefix: str = "") -> str:
@@ -1872,7 +2019,8 @@ def describe_source(directory: Path, since: date | None = None, total: int | Non
     try:
         commit = gitctx._git(["rev-parse", "--short", "HEAD"], source_root).strip() or None
         status = gitctx.run_git(
-            ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", rel], source_root,
+            ["status", "--porcelain=v1", "-z", "--untracked-files=all", gitctx.SUBMODULES_VISIBLE, "--", rel],
+            source_root,
         )
         if status.returncode == 0:
             uncommitted = len([f for f in status.stdout.split("\0") if f])
@@ -2002,12 +2150,13 @@ def after_gate(root: Path, evidence_root: str, head: str, repo_dir: Path, out: s
                 return (f"[gate] report: {DEFAULT_OUT} is not ignored by git, so it was not written (it "
                         "would dirty the tree; `disensor init --upgrade` adds it to .gitignore, or run "
                         "`disensor report` yourself)")
-        declarations, unreadable = read_tree(head, evidence_root, repo_dir)
-        coverage = None
-        if base:
-            from .branch import branch_coverage  # gate imports this module: resolved here, not at import
-            coverage = branch_coverage(base, evidence_root, config_path or DEFAULT_CONFIG, repo_dir,
-                                       label="la base del PR")
+        with gitctx.reading_session(repo_dir):
+            declarations, unreadable = read_tree(head, evidence_root, repo_dir)
+            coverage = None
+            if base:
+                from .branch import branch_coverage  # gate imports this module: resolved here, not at import
+                coverage = branch_coverage(base, evidence_root, config_path or DEFAULT_CONFIG, repo_dir,
+                                           label="la base del PR")
         write_html(destination, build_html(declarations, unreadable,
                                            Source(directory=evidence_root, commit=head[:7]), coverage))
         return summary_line(declarations, unreadable, destination, prefix="[gate] report: ")

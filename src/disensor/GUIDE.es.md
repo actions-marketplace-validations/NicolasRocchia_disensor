@@ -1,4 +1,4 @@
-# Cómo se llena una declaración de residuo (residue/v0.4)
+# Cómo se llena una declaración de residuo (residue/v0.5)
 
 > **Traducción.** La versión normativa es [`GUIDE.md`](GUIDE.md), en inglés, que
 > es la que imprime `disensor guide`. Si las dos difieren, manda la inglesa:
@@ -14,10 +14,10 @@ runbook, no esta guía; la skill manda acá para cada campo.
 El validador (`disensor validate`) hace cumplir buena parte de lo que está
 descrito acá, pero no todo: donde hay una regla del validador, esta guía la
 nombra, y lo que no se nombra es obligación del método que nadie verifica por
-vos. El gate de CI agrega sus propios chequeos, G1 a G9: algunos leen el artefacto
+vos. El gate de CI agrega sus propios chequeos, G1 a G10: algunos leen el artefacto
 que estás llenando (su nivel, su confinamiento, si el commit revisado pertenece
 al pull request) y otros leen el pull request entero (cobertura, testigo de
-integración, evidencia de solo agregar). Están documentados en la referencia, no
+integración, evidencia de solo agregar, el seguimiento de sus planes). Están documentados en la referencia, no
 acá. Llenar el artefacto bien la primera vez sale más barato que iterar contra
 sus errores.
 
@@ -31,6 +31,19 @@ el resultado, y `disensor new --gate <plan|diff|architecture> --level <A|B|C>
 --round <resultado>` crea la declaración prellenada con lo que esa ronda
 observó (revisor, anclas, hashes), y no con el HEAD que haya cuando la corras.
 Los pasos 2, 4, 5 y 6 son los mismos en los dos caminos.
+
+Un evento con más de una ronda lleva todos los resultados, del más viejo al
+más nuevo: `--round primero.json --round segundo.json`. El último es la ronda
+a la que queda anclada la declaración, con los mismos chequeos que una ronda
+sola. Los anteriores tienen que ser de la misma compuerta y del mismo
+repositorio y, cuando llevan un commit, revisar uno que la ronda siguiente
+tiene detrás; no se les pide el informe en disco. Viajan bajo
+`extensions["dev.disensor.rounds"]`: `count`, `reviewer_seconds_total` cuando
+todas las rondas se cronometraron, y `results`, una entrada por ronda con sus
+hashes, los segundos de su revisor, cuántos intentos llevó y, en el perfil
+completo, los commits que revisó. Es dato declarado: ninguna regla y ninguna
+compuerta lo lee. Una ronda de plan o de arquitectura no lleva commit, así
+que el orden de esas es el que diste.
 
 1. `disensor prompt --gate <plan|diff|architecture>` imprime la consigna adversarial.
    Entregásela, junto con el material bajo revisión, a un revisor de OTRA familia
@@ -64,6 +77,18 @@ que lo usa, y `new --round` lo lleva como `consent` bajo
 `extensions["dev.disensor.round"]`. Es lo que vio el proceso, no quién lo
 tipeó.
 
+Cuando git mostró archivos de una ronda diff como binarios, el revisor recibió
+una línea de marcador por cada uno en lugar de su contenido, y su paquete los
+listó con los objetos de los dos lados. `new --round` agrega entonces un ítem
+`execution_gap` cuyo `FILL_IN` los nombra. Si el revisor leyó los dos lados de
+cada uno, borrá el ítem; si no, dejalo y decí qué quedó sin leer. En el perfil
+minimizado el `FILL_IN` no los nombra (están en `observed.binary_files` del
+resultado) y el ítem no puede llevar descripción: escribí qué quedó sin leer
+donde tu equipo guarda ese registro, poné su sha256 en `description_hash`
+(`disensor hash <archivo>`) y borrá la descripción (R15). Es un
+recordatorio que bloquea la validación hasta que alguien decida, no un control
+por ruta: nada verifica si el revisor los abrió.
+
 Declará lo que pasó, no lo que debería haber pasado. Un evento sin hallazgos y
 con una declaración expresa de ausencia es un dato válido, no un fracaso.
 
@@ -73,13 +98,23 @@ con una declaración expresa de ausencia es un dato válido, no un fracaso.
 después. Cada una tiene su propia consigna empaquetada.
 
 - **`plan`**: el plan antes de implementar. El momento más barato para
-  equivocarse. Un hallazgo `incorporated` acá puede cerrar con un
-  `fix_verification` de tipo `pending_in_diff_gate`, porque la corrección
-  todavía no está escrita.
+  equivocarse. Un hallazgo `incorporated` acá es un compromiso: la corrección
+  todavía no está escrita, así que desde residue/v0.5 el plan no puede darla
+  por verificada (`diff_gate` y `specific_test` fallan, R14). Dejá
+  `fix_verification` afuera o usá `pending_in_diff_gate`, y en el perfil
+  completo dale al hallazgo una `description`: es lo que se le va a preguntar
+  a la ronda de diff. Si la corrección cerró dentro del propio plan, porque el
+  plan corregido ya no propone lo que el hallazgo objetaba, decilo con
+  `closed_in_plan` y una `reference` que diga dónde; entonces no es un
+  compromiso. La revisión del plan sigue siendo opcional: un pull request que
+  no declara planes no tiene compromisos y no paga nada por ellos.
 - **`diff`**: el cambio antes de mergear. Es la que el gate de CI exige para
   código, y la única donde `incorporated` requiere que la corrección haya
   pasado su propia verificación (`diff_gate` o `specific_test`, regla R7).
-  Aplicar la corrección no es cerrar el hallazgo; verificarla sí.
+  Aplicar la corrección no es cerrar el hallazgo; verificarla sí. Cuando el
+  mismo pull request declara un plan, su ronda de diff recibe los compromisos
+  de ese plan y la declaración dice qué pasó con cada uno (ver Seguimiento del
+  plan).
 - **`architecture`**: una decisión de diseño o una comparación de alternativas,
   cuando la pregunta no es si el código está bien sino si la forma lo está.
   Mismo contrato que las otras; lo que cambia es la consigna y el horizonte de
@@ -87,6 +122,51 @@ después. Cada una tiene su propia consigna empaquetada.
 
 Un repositorio declara en su configuración qué compuerta acepta para qué rutas.
 Por defecto todo exige `diff`.
+
+## Seguimiento del plan
+
+Solo un plan declarado en el mismo pull request deja compromisos, y solo uno
+escrito bajo residue/v0.5 en el perfil completo: un plan minimizado no lleva
+texto que entregar. Un compromiso se nombra por su par, el `event_id` del plan
+y el `id` del hallazgo, y lo identifica su huella, `commitment_hash`: el sha256
+de su título, su descripción, su ubicación y su `remedy_adjustment`. Editar
+cualquiera de esos después de la ronda cambia la huella; editar su severidad o
+su verificación, no.
+
+`disensor round --gate diff` encuentra los planes que agrega el pull request y
+le entrega sus compromisos al revisor después del material, como datos.
+Después `new --round` escribe una fila por compromiso en `plan_followups`,
+justo después de `residue`:
+
+- entregado a la ronda: `outcome: unanswered` con `cause: not_answered`, más un
+  ítem `execution_gap` con `gap_reason: commitment_unanswered` cuyo `FILL_IN`
+  resolvés vos. Leé lo que dijo el revisor y cambiá la fila por lo que pasó.
+- no entregado, porque el plan llegó después de la ronda o el resultado es
+  anterior al seguimiento: `cause: not_delivered`.
+- entregado con otra huella, porque el plan cambió después de la ronda:
+  `cause: changed_after_round`.
+
+Los tres resultados, que R14 verifica dentro de la declaración:
+
+- `confirmed`: la ronda verificó que el código cumple el compromiso. Nada más
+  en la declaración reclama el par.
+- `finding`: la ronda planteó algo sobre él, y ese hallazgo de esta
+  declaración lleva el par en `plan_origin`.
+- `unanswered`: nadie lo verificó. Un ítem `execution_gap` con
+  `gap_reason: commitment_unanswered` lleva el par en `plan_origin`, con
+  `requires_human_attention: true` y, en el perfil completo, una descripción
+  del porqué. Un ítem por causa, que puede agrupar varios compromisos: en Nivel
+  A alcanza entonces una sola `lead_acceptance` para todos (R5).
+
+`new --round` acepta además un HEAD que se movió después de la ronda, siempre
+que cada ruta que se movió sea una declaración de este pull request. Cualquier
+otro movimiento sigue siendo motivo para correr la ronda de nuevo.
+
+Contra el pull request, G10 pide que cada compromiso de sus planes tenga una
+fila con su huella vigente en una declaración de diff que sea testigo del pull
+request; entre testigos, gana el resultado negativo. Una fila que nombra un par
+que no es compromiso de este pull request falla. Sin un testigo de diff, el
+gate anota que el seguimiento no se evaluó y no falla por eso.
 
 ## Actores
 
@@ -170,7 +250,8 @@ info), `title`, `description`, `location` (solo en el perfil completo), y:
   - `incorporated`: el hallazgo cambió el plan o el código. En la compuerta de
     diff TENÉS que agregar `fix_verification` de tipo `diff_gate` o
     `specific_test` (R7); `pending_in_diff_gate` no es legal ahí. R7 dispara
-    solo en la compuerta de diff, así que plan y architecture lo aceptan. Si el remedio que propuso el revisor estaba mal y vos lo
+    solo en la compuerta de diff, así que plan y architecture lo aceptan; un plan bajo residue/v0.5
+    no puede declarar una corrección verificada (R14, ver Seguimiento del plan). Si el remedio que propuso el revisor estaba mal y vos lo
     corregiste, registrá `remedy_adjustment`.
   - `debt_recorded`: válido, diferido; requiere `debt_id` (esquema).
   - `owner_decision`: válido, el dueño cambió el alcance, el comportamiento o
@@ -223,7 +304,18 @@ persona. O `items` o la ausencia expresa, nunca un campo vacío.
     `requires_human_attention: true`).
   - `execution_gap`: comportamiento que la ejecución no pudo arbitrar; agregá
     `gap_reason`. En Nivel A un gap de ejecución bloquea el merge hasta que un
-    referente técnico lo acepte por escrito (`lead_acceptance`, R5).
+    referente técnico lo acepte por escrito (`lead_acceptance`, R5), con una
+    `date` que es una fecha y hora RFC 3339 con su zona, como
+    `2026-07-15T19:00:00-03:00` (R16): un día suelto se rechaza. Los
+    motivos: `environment_not_reproducible`, `third_party_no_test_environment`,
+    `unobservable_before_release` (solo la release publicada puede mostrarlo,
+    como el paquete o la Action en el tag), `reviewer_confinement` (el
+    confinamiento del revisor se sostuvo y le impidió ejercitar algo; un
+    confinamiento violado no es esto), `commitment_unanswered` (ver
+    Seguimiento del plan) y `other`. El tercero, el cuarto y el quinto existen
+    desde residue/v0.5, y desde esa versión `other` tiene que decir qué brecha
+    es: una descripción de al menos 10 caracteres además de los blancos, o en
+    el perfil minimizado su `description_hash` (R15).
 - Ausencia: `"declared_absence": true` más `declaration`, mínimo 30 caracteres
   de texto concreto. Los marcadores genéricos (none, n/a, all resolved,
   ninguno, todo resuelto...) los rechaza R2. Su lista es cerrada y cubre inglés
@@ -254,14 +346,19 @@ runner sí puede medir es al revisor solo: `disensor new --round` lo lleva como
 `reviewer_seconds` bajo `extensions["dev.disensor.round"]`, el tiempo de pared
 del intento que produjo el informe. Es un piso de `extra_time_sec`, no un valor
 para él: copiarlo ahí declararía que el ciclo costó lo que costó el revisor.
-`token_cost` se llena solo con lo que el revisor o el generador reportaron;
-ninguna receta del catálogo lo reporta hoy, así que queda a mano. "Contá, no
-estimes" vale para los dos.
+Un valor por debajo suele querer decir que se contó solo lo posterior a la
+ronda: `disensor validate` y el gate avisan cuando `extra_time_sec` es menor
+que `reviewer_seconds`, y aceptan la declaración igual, porque el espacio de
+extensiones no es parte del protocolo y ninguna regla lo lee. `token_cost` se
+llena solo con lo que el revisor o el generador reportaron; ninguna receta del
+catálogo lo reporta hoy, así que queda a mano. "Contá, no estimes" vale para
+los dos.
 
 ## Perfil minimizado
 
 R9 remueve el texto libre que cubre: nada de títulos, descripciones ni
-ubicaciones en los hallazgos; nada de descripciones en los ítems; evidencia solo
+ubicaciones en los hallazgos; nada de descripciones en los ítems (un gap de
+ejecución `other` lleva en su lugar su `description_hash`, R15); evidencia solo
 como `hash`; y rechaza un `repository` que empiece con `http`. Ojo con el
 literal: ese chequeo no atrapa `HTTPS://`, `ssh://`, `git://` ni
 `git@host:repo`, que son localizadores en claro y hoy pasan.
@@ -290,5 +387,10 @@ R4 el revisor comparte la familia del generador; R5 gap de ejecución en Nivel A
 sin aceptación del referente; R6 conteos que no cierran; R7 incorporado sin
 corrección verificada en la compuerta de diff; R8 refutación interpretativa sin
 atención humana; R9 fugas de texto en el perfil minimizado; R10 perfil completo
-sin hallazgos; errores de forma del `schema` (campos requeridos que faltan,
+sin hallazgos; R11 revisor degradado sin su ítem `reviewer_correlation`; R12
+endurecimiento no verificado sin su ítem `reviewer_hardening_gap`; R13
+identificadores duplicados o referencias a un revisor no declarado; R14
+compromisos de un plan y su seguimiento; R15 un gap de ejecución `other` que no
+dice cuál; R16 un campo `date-time` que no es una fecha y hora RFC 3339 con su
+zona; errores de forma del `schema` (campos requeridos que faltan,
 enums equivocados, patrones mal).

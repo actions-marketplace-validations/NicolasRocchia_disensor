@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import __version__
 from .brief import GATES, main_prompt
+from .cost import reviewer_floor_warning
 from .gate import main_gate
 from .guide import main_guide, main_hash
 from .init import main_init
@@ -50,6 +51,11 @@ def main_validate(args) -> int:
             print(f"{path}: cannot read ({exc.strerror or exc})")
             failed = True
             continue
+        except UnicodeDecodeError:
+            print(f"{path}: not UTF-8. A declaration is a UTF-8 JSON file; a shell redirection "
+                  "can write another encoding without saying so")
+            failed = True
+            continue
         except json.JSONDecodeError as exc:
             print(f"{path}: not valid JSON ({exc})")
             failed = True
@@ -58,6 +64,9 @@ def main_validate(args) -> int:
         print(f"{path}: {'VALID' if not errors else 'INVALID'}")
         for msg in errors:
             print(f"  {msg}")
+        floor = reviewer_floor_warning(artifact)
+        if floor:
+            print(f"  warning: {floor}")
         failed = failed or bool(errors)
         invalid_artifact = invalid_artifact or bool(errors)
     if invalid_artifact:
@@ -92,7 +101,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Write the skill but not the CLAUDE.md section, for a repository whose "
                           "agent is not Claude Code.")
     init.add_argument("--claude-global", action="store_true",
-                      help="Write the Claude Code section and skill to ~/.claude instead of the repo.")
+                      help="Write the Claude Code section and skill to ~/.claude instead of the repo. "
+                           "With --upgrade, those are the ones brought up to date.")
     init.add_argument("--no-workflow", action="store_true", help="Do not write the CI workflow.")
     init.add_argument("--upgrade", action="store_true",
                       help="Bring the managed blocks of an older installation up to this version. "
@@ -108,26 +118,28 @@ def build_parser() -> argparse.ArgumentParser:
     new.add_argument("--gate", "--compuerta", choices=["plan", "diff", "architecture"], default="diff")
     new.add_argument("--level", "--nivel", choices=["A", "B", "C"], default="B")
     new.add_argument("--profile", "--perfil", choices=["full", "minimized"], default="full")
-    new.add_argument("--round", metavar="RESULT",
+    new.add_argument("--round", metavar="RESULT", action="append",
                      help="Result of `disensor round` (or - for standard input): prefills what "
                           "the runner observed and anchors the declaration to the commits it "
-                          "actually reviewed.")
+                          "actually reviewed. Repeat it for an event with several rounds, oldest "
+                          "first: the last one is the round the declaration is anchored to, and "
+                          "the others are recorded with it.")
     new.set_defaults(func=main_new)
 
     validate = sub.add_parser("validate", aliases=["validar"],
-                              help="Validate artifacts against the schema and rules R0 to R10.")
+                              help="Validate artifacts against the schema and rules R0 to R16.")
     validate.add_argument("files", nargs="+")
     validate.set_defaults(func=main_validate)
 
     gate = sub.add_parser(
         "gate",
-        help="CI gate: validates the declarations this PR adds and applies policy G1 to G9.",
+        help="CI gate: validates the declarations this PR adds and applies policy G1 to G10.",
         # `help` solo se ve en el listado de `disensor --help`; `description` es lo
         # que muestra `disensor gate --help`, que es donde alguien mira cuando
         # quiere saber que hace este subcomando.
         description=(
             "CI gate: validates the residue declarations this PR adds and applies policy "
-            "G1 to G9. Everything it decides comes from git objects in the merge-base..head "
+            "G1 to G10. Everything it decides comes from git objects in the merge-base..head "
             "range, never from the working tree."
         ),
     )
@@ -188,6 +200,9 @@ def build_parser() -> argparse.ArgumentParser:
     pack.add_argument("--head", "--cabeza", default=None, help="Head of the range (a diff gate needs it).")
     pack.add_argument("--material", default=None,
                       help="File with the plan or decision under review, or - for standard input.")
+    pack.add_argument("--inline", action="store_true",
+                      help="Diff gate: put the diff of the range inside the package, as a round "
+                           "does for a reviewer that cannot run git.")
     pack.add_argument("--branch", default=None,
                       help="Branch name, for the reviewer's context. Delivery only: not in the hash.")
     pack.add_argument("--report", default=None,
@@ -196,6 +211,9 @@ def build_parser() -> argparse.ArgumentParser:
                       help="Path of the repository (defaults to the working directory). The package "
                            "names it by its origin URL, normalised, and resolves --base and --head "
                            "against it.")
+    pack.add_argument("--directory", "--directorio", default=".residue",
+                      help="Diff gate: the evidence directory, where the plans of the pull request "
+                           "whose commitments travel in the package are read from.")
     pack.add_argument("--output", "--salida", metavar="FILE",
                       help="Write the package to a file, keeping its bytes. The pack_hash printed is "
                            "of the canonical package, delivery lines excluded.")
@@ -222,7 +240,9 @@ def build_parser() -> argparse.ArgumentParser:
                           "(same_model_fresh_context) from another model of the family. Without "
                           "it, a reviewer of that family is recorded as the same model, the "
                           "least independence the round can claim.")
-    rnd.add_argument("--base", default=None)
+    rnd.add_argument("--base", default=None,
+                     help="Target of the range (diff gate). For plan and architecture, the commit "
+                          "whose configuration sets the criticality level; left out, HEAD's does.")
     rnd.add_argument("--head", "--cabeza", default=None)
     rnd.add_argument("--material", default=None,
                      help="Plan or decision under review (plan and architecture gates).")
@@ -265,6 +285,17 @@ def build_parser() -> argparse.ArgumentParser:
     radd.add_argument("--stdin", choices=["pack"], default=None,
                       help="Pass the package on standard input instead of as an argument.")
     radd.add_argument("--egress", choices=["local", "cloud", "unknown"], default="unknown")
+    radd.add_argument("--material", choices=["agentic", "inline"], default=None,
+                      help="How an entry outside the catalogue gets the change of a diff round: "
+                           "agentic reads the range with git itself; inline, the default, gets "
+                           "the diff inside its package. A catalogued recipe brings its own.")
+    radd.add_argument("--max-inline-bytes", type=int, default=None, metavar="N",
+                      help="Largest package with material inside (a diff round for an inline "
+                           "reviewer, a plan, an architecture decision) this reviewer takes, in "
+                           "UTF-8 bytes. Set it to what fits in the model's effective context "
+                           "window with room for the answer: the round cannot see a backend cut "
+                           "the prompt. ollama and entries outside the catalogue take no such "
+                           "package without it.")
     radd.add_argument("--yes", action="store_true",
                       help="Approve exactly what the command prints before writing it.")
     radd.add_argument("--executable", metavar="PATH",
@@ -371,7 +402,17 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _utf8_output() -> None:
+    # Una salida redirigida en Windows es cp1252, tambien bajo `python -I`: una
+    # ruta que no entra ahi revienta en print() y el gate queda sin veredicto (#199).
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def main() -> None:
+    _utf8_output()
     args = build_parser().parse_args()
     sys.exit(args.func(args))
 

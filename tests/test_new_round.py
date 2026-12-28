@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from disensor.cli import build_parser
-from disensor.template import ROUND_RESULT_VERSION, RoundMismatch, from_round
+from disensor.template import ROUND_RESULT_ORDINAL, ROUND_RESULT_VERSION, RoundMismatch, from_round
 
 
 def git(repo: Path, *args: str) -> str:
@@ -200,9 +200,62 @@ def test_the_observed_data_travels_in_the_extension_space(repo: Path, informe: P
     a = from_round(resultado_de(repo, informe), "diff", "B", "full", repo)
     ext = a["extensions"]["dev.disensor.round"]
     assert set(ext) == {"result_version", "pack_hash", "report_hash"}
-    assert ext["result_version"] == 4
+    assert ext["result_version"] == ROUND_RESULT_ORDINAL
     assert ext["pack_hash"].startswith("sha256:")
     assert ext["report_hash"].startswith("sha256:")
+
+
+@pytest.mark.parametrize("version", [4, 5])
+@pytest.mark.parametrize("gate", ["diff", "plan", "architecture"])
+def test_an_older_result_is_still_read_as_it_was(version, gate, repo: Path, informe: Path):
+    """Un resultado v4 o v5 se sigue leyendo, con su ordinal: es lo que dice con
+    que forma del paquete se recomputa su `pack_hash`. El de plan o arquitectura
+    conserva su `material_hash`, que en v4 ya existia."""
+    extra = {} if gate == "diff" else {"material_hash": "sha256:" + "c" * 64}
+    r = resultado_de(repo, informe, gate=gate, hashes=extra)
+    r["result_version"] = f"disensor/round-result/v{version}"
+    ext = from_round(r, gate, "B", "full", repo)["extensions"]["dev.disensor.round"]
+    assert ext["result_version"] == version
+    assert ("material_hash" in ext) is (gate != "diff")
+
+
+def _binario(nombre: str) -> dict:
+    return {"status": "A", "old_path": None, "new_path": nombre,
+            "old_oid": None, "new_oid": "e" * 40, "binary_content": True}
+
+
+def test_files_that_reached_the_reviewer_as_a_marker_prefill_an_execution_gap(repo: Path, informe: Path):
+    r = resultado_de(repo, informe, observed={"binary_files": [_binario("logo.png")]})
+    [item] = from_round(r, "diff", "B", "full", repo)["residue"]["items"]
+    assert item["class"] == "execution_gap" and item["requires_human_attention"] is True
+    assert item["description"].startswith("FILL_IN: 1 file(s)") and "logo.png" in item["description"]
+
+    muchos = [_binario(f"img{n}.png") for n in range(7)]
+    r = resultado_de(repo, informe, observed={"binary_files": muchos})
+    [item] = from_round(r, "diff", "B", "full", repo)["residue"]["items"]
+    assert "img4.png and 2 more" in item["description"] and "img5.png" not in item["description"]
+
+
+def test_in_the_minimized_profile_the_gap_for_the_markers_names_no_file(repo: Path, informe: Path):
+    r = resultado_de(repo, informe, observed={"binary_files": [_binario("clientes-2026.xlsx")]})
+    [item] = from_round(r, "diff", "B", "minimized", repo)["residue"]["items"]
+    assert item["class"] == "execution_gap" and item["requires_human_attention"] is True
+    assert item["description"].startswith("FILL_IN: 1 file(s)")
+    assert "clientes-2026" not in item["description"]
+
+
+def test_a_round_without_markers_prefills_no_gap_for_them(repo: Path, informe: Path):
+    r = resultado_de(repo, informe, observed={"binary_files": []})
+    assert "items" not in from_round(r, "diff", "B", "full", repo)["residue"]
+
+
+def test_an_inline_diff_round_carries_its_material_hash(repo: Path, informe: Path):
+    """El diff que viajo adentro del paquete es material: su hash va a la
+    extension, para que un tercero compare el diff que regenera (#152)."""
+    r = resultado_de(repo, informe, hashes={"material_hash": "sha256:" + "d" * 64})
+    ext = from_round(r, "diff", "B", "full", repo)["extensions"]["dev.disensor.round"]
+    assert ext["result_version"] == ROUND_RESULT_ORDINAL
+    assert ext["material_hash"] == "sha256:" + "d" * 64
 
 
 def test_the_material_hash_travels_when_the_round_had_one(repo: Path, informe: Path):
@@ -500,3 +553,351 @@ def test_a_hand_edited_consent_cannot_park_text_in_the_extension(repo: Path, inf
     assert a["extensions"]["dev.disensor.round"]["consent"] == {"recorded": False}
     sin_forma = from_round(_con_consentimiento(repo, informe, "texto"), "diff", "B", "full", repo)
     assert "consent" not in sin_forma["extensions"]["dev.disensor.round"]
+
+
+def commit(repo: Path, nombre: str) -> str:
+    (repo / nombre).write_text("x = 1\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", nombre)
+    return git(repo, "rev-parse", "HEAD")
+
+
+def new_con(repo: Path, tmp_path: Path, resultados: list[dict], monkeypatch, *extra: str) -> int:
+    monkeypatch.chdir(repo)
+    argv = ["new", "--gate", resultados[-1].get("gate", "diff"), *extra]
+    for n, resultado in enumerate(resultados):
+        archivo = tmp_path / f"resultado-{n}.json"
+        archivo.write_text(json.dumps(resultado), encoding="utf-8")
+        argv += ["--round", str(archivo)]
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+def dos_rondas(repo: Path, informe: Path) -> list[dict]:
+    primera = resultado_de(repo, informe, hashes={"pack_hash": "sha256:" + "1" * 64}, observed={
+        "attempts": [{"id": "codex", "outcome": "ok", "seconds": 100, "independence": "cross_family"}],
+        "report_path": str(informe.with_name("ya-no-esta.md")),
+        "report_hash": "sha256:" + "c" * 64,
+    })
+    commit(repo, "b.py")
+    segunda = resultado_de(repo, informe, observed={"attempts": [
+        {"id": "gemini", "outcome": "failed", "seconds": 9, "independence": "cross_family"},
+        {"id": "codex", "outcome": "ok", "seconds": 50, "independence": "cross_family"},
+    ]})
+    return [primera, segunda]
+
+
+def declarada(repo: Path) -> dict:
+    [archivo] = (repo / ".residue").iterdir()
+    return json.loads(archivo.read_text(encoding="utf-8"))
+
+
+def test_every_round_of_the_event_travels_oldest_first(repo: Path, informe: Path, tmp_path, monkeypatch):
+    primera, segunda = dos_rondas(repo, informe)
+    assert new_con(repo, tmp_path, [primera, segunda], monkeypatch) == 0
+    a = declarada(repo)
+    assert a["event"]["head_commit"] == segunda["anchors"]["head_oid"]
+    assert a["extensions"]["dev.disensor.round"] == from_round(segunda, "diff", "B", "full", repo)["extensions"]["dev.disensor.round"]
+    rondas = a["extensions"]["dev.disensor.rounds"]
+    assert rondas["count"] == 2 and rondas["reviewer_seconds_total"] == 150
+    assert [r["head_oid"] for r in rondas["results"]] == [primera["anchors"]["head_oid"], segunda["anchors"]["head_oid"]]
+    assert [r["attempts"] for r in rondas["results"]] == [1, 2]
+    assert rondas["results"][0]["report_hash"] == "sha256:" + "c" * 64
+
+
+def test_one_round_declares_what_it_always_declared(repo: Path, informe: Path, tmp_path, monkeypatch):
+    assert new_con(repo, tmp_path, [resultado_de(repo, informe)], monkeypatch) == 0
+    assert list(declarada(repo)["extensions"]) == ["dev.disensor.round"]
+
+
+def test_rounds_out_of_order_are_refused(repo: Path, informe: Path, tmp_path, monkeypatch, capsys):
+    primera, segunda = dos_rondas(repo, informe)
+    git(repo, "checkout", "-q", primera["anchors"]["head_oid"])
+    informe_viejo = tmp_path / "viejo.md"
+    informe_viejo.write_text("viejo", encoding="utf-8")
+    primera["observed"]["report_path"] = str(informe_viejo)
+    primera["observed"]["report_hash"] = "sha256:" + hashlib.sha256(informe_viejo.read_bytes()).hexdigest()
+    assert new_con(repo, tmp_path, [segunda, primera], monkeypatch) == 1
+    assert "oldest first" in capsys.readouterr().out
+    assert not (repo / ".residue").exists() or not list((repo / ".residue").iterdir())
+
+
+@pytest.mark.parametrize("cambio, mensaje", [
+    ({"gate": "plan"}, "was a plan gate"),
+    ({"repository": "github.com/otro/repo"}, "was run in github.com/otro/repo"),
+    ({"result_version": "disensor/round-result/v1"}, "declares 'disensor/round-result/v1'"),
+    ({"declared": {"reviewer_id": None}}, "records no reviewer"),
+    ({"observed": {"attempts": "ninguno"}}, "malformed"),
+], ids=["otra compuerta", "otro repositorio", "version vieja", "sin revisor", "mal formado"])
+def test_an_earlier_round_that_is_not_of_this_event_is_refused(cambio, mensaje, repo: Path, informe: Path,
+                                                               tmp_path, monkeypatch, capsys):
+    primera, segunda = dos_rondas(repo, informe)
+    for clave, valor in cambio.items():
+        if isinstance(valor, dict):
+            primera[clave].update(valor)
+        else:
+            primera[clave] = valor
+    assert new_con(repo, tmp_path, [primera, segunda], monkeypatch) == 1
+    assert mensaje in capsys.readouterr().out
+
+
+def test_the_same_result_twice_is_refused(repo: Path, informe: Path, tmp_path, monkeypatch, capsys):
+    unica = resultado_de(repo, informe)
+    assert new_con(repo, tmp_path, [unica, unica], monkeypatch) == 1
+    assert "already given" in capsys.readouterr().out
+
+
+def test_two_results_cannot_both_come_from_standard_input(repo: Path, monkeypatch, capsys):
+    monkeypatch.chdir(repo)
+    args = build_parser().parse_args(["new", "--gate", "diff", "--round", "-", "--round", "-"])
+    assert args.func(args) == 1
+    assert "only one --round can be -" in capsys.readouterr().out
+
+
+def test_plan_rounds_carry_no_commit_and_keep_the_given_order(repo: Path, informe: Path, tmp_path, monkeypatch):
+    sin_commit = {"target_tip_oid": "", "merge_base_oid": "", "head_oid": ""}
+    primera = resultado_de(repo, informe, gate="plan", anchors=sin_commit, hashes={"pack_hash": "sha256:" + "1" * 64})
+    segunda = resultado_de(repo, informe, gate="plan", anchors=sin_commit)
+    assert new_con(repo, tmp_path, [primera, segunda], monkeypatch) == 0
+    resultados = declarada(repo)["extensions"]["dev.disensor.rounds"]["results"]
+    assert [r["pack_hash"][-1] for r in resultados] == ["1", "b"]
+    assert all("head_oid" not in r for r in resultados)
+
+
+def test_the_minimized_profile_admits_the_rounds_because_they_carry_no_commit(repo: Path, informe: Path, tmp_path,
+                                                                             monkeypatch):
+    from disensor.rules import validate_artifact
+
+    primera, segunda = dos_rondas(repo, informe)
+    assert new_con(repo, tmp_path, [primera, segunda], monkeypatch, "--profile", "minimized") == 0
+    extensiones = declarada(repo)["extensions"]
+    assert all("head_oid" not in r and "base_oid" not in r for r in extensiones["dev.disensor.rounds"]["results"])
+    ejemplo = json.loads((Path(__file__).resolve().parents[1] / "spec" / "examples"
+                          / "example_3_minimized_profile.json").read_text(encoding="utf-8"))
+    ejemplo["extensions"] = extensiones
+    assert validate_artifact(ejemplo) == []
+    ejemplo["extensions"]["dev.disensor.rounds"]["results"][0]["head_oid"] = primera["anchors"]["head_oid"]
+    assert validate_artifact(ejemplo), "un OID de git en la extension minimizada tendria que invalidar"
+
+
+PLAN_DEL_PR = Path(__file__).resolve().parents[1] / "spec" / "examples" / "example_1_plan_gate.json"
+
+
+def _commit(repo: Path, mensaje: str) -> str:
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", mensaje)
+    return git(repo, "rev-parse", "HEAD")
+
+
+def _declarar_plan(repo: Path, plan: dict | None = None) -> tuple[dict, str]:
+    plan = plan or json.loads(PLAN_DEL_PR.read_text(encoding="utf-8"))
+    relativa = f".residue/{plan['event']['event_id']}.json"
+    (repo / ".residue").mkdir(exist_ok=True)
+    (repo / relativa).write_text(json.dumps(plan), encoding="utf-8")
+    return plan, relativa
+
+
+def _resultado_del_pr(repo: Path, informe: Path, base: str, entregados=(), **cambios) -> dict:
+    r = resultado_de(repo, informe, **cambios)
+    r["anchors"].update(merge_base_oid=base, target_tip_oid=base)
+    r["observed"].update(evidence_directory=".residue", commitment_diagnostics=[],
+                         commitments=[c.anchor() for c in entregados])
+    return r
+
+
+@pytest.fixture()
+def pr(repo: Path) -> str:
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "-b", "trabajo")
+    return base
+
+
+def _seguimiento(a: dict) -> list[tuple[str, str]]:
+    return [(f["finding"], f["cause"]) for f in a.get("plan_followups", []) if f["outcome"] == "unanswered"]
+
+
+def _items_de_compromisos(a: dict) -> list[dict]:
+    return [i for i in a.get("residue", {}).get("items", []) if i.get("gap_reason") == "commitment_unanswered"]
+
+
+def test_the_commitments_the_round_received_are_preloaded_as_unanswered(repo: Path, informe: Path, pr: str):
+    from disensor.commitments import commitments_of
+
+    plan, relativa = _declarar_plan(repo)
+    (repo / "b.py").write_text("y = 2\n", encoding="utf-8")
+    _commit(repo, "plan y codigo")
+    entregados, _ = commitments_of(plan, relativa)
+    a = from_round(_resultado_del_pr(repo, informe, pr, entregados), "diff", "B", "full", repo)
+
+    assert _seguimiento(a) == [("h1", "not_answered"), ("h2", "not_answered"),
+                               ("h3", "not_answered"), ("h4", "not_answered")]
+    assert [f["commitment_hash"] for f in a["plan_followups"]] == [c.commitment_hash for c in entregados]
+    item, = _items_de_compromisos(a)
+    assert item["class"] == "execution_gap" and item["requires_human_attention"] is True
+    assert item["plan_origin"] == [{"plan_event": plan["event"]["event_id"], "finding": f"h{n}"} for n in (1, 2, 3, 4)]
+    assert item["description"].startswith("FILL_IN")
+    assert list(a).index("plan_followups") == list(a).index("residue") + 1
+
+
+def test_a_plan_declared_after_the_round_moves_head_and_its_commitments_were_not_delivered(
+    repo: Path, informe: Path, pr: str,
+):
+    from disensor.template import FILL_COMMITMENTS
+
+    (repo / "b.py").write_text("y = 2\n", encoding="utf-8")
+    revisado = _commit(repo, "codigo")
+    r = _resultado_del_pr(repo, informe, pr)
+    _declarar_plan(repo)
+    _commit(repo, "plan tardio")
+
+    a = from_round(r, "diff", "B", "full", repo)
+    assert a["event"]["head_commit"] == revisado
+    assert _seguimiento(a) == [(f"h{n}", "not_delivered") for n in (1, 2, 3, 4)]
+    item, = _items_de_compromisos(a)
+    assert item["description"] == FILL_COMMITMENTS["not_delivered"]
+
+
+def test_a_commitment_edited_after_the_round_is_not_the_one_it_received(repo: Path, informe: Path, pr: str):
+    from disensor.commitments import commitments_of
+
+    plan, relativa = _declarar_plan(repo)
+    _commit(repo, "plan")
+    entregados, _ = commitments_of(plan, relativa)
+    r = _resultado_del_pr(repo, informe, pr, entregados)
+    plan["findings"][0]["description"] += " Y algo mas."
+    _declarar_plan(repo, plan)
+    _commit(repo, "plan corregido")
+
+    a = from_round(r, "diff", "B", "full", repo)
+    assert _seguimiento(a) == [("h1", "changed_after_round"), ("h2", "not_answered"),
+                               ("h3", "not_answered"), ("h4", "not_answered")]
+    assert [len(i["plan_origin"]) for i in _items_de_compromisos(a)] == [3, 1]
+
+
+@pytest.mark.parametrize("ruta, contenido", [
+    ("c.py", "z = 3\n"),
+    (".residue/notas.json", '{"no": "es una declaracion"}'),
+    (".residue/sub/plan.json", PLAN_DEL_PR.read_text(encoding="utf-8")),
+])
+def test_head_moved_by_anything_but_a_declaration_of_the_pull_request_is_refused(
+    repo: Path, informe: Path, pr: str, ruta: str, contenido: str,
+):
+    (repo / "b.py").write_text("y = 2\n", encoding="utf-8")
+    _commit(repo, "codigo")
+    r = _resultado_del_pr(repo, informe, pr)
+    (repo / ruta).parent.mkdir(parents=True, exist_ok=True)
+    (repo / ruta).write_text(contenido, encoding="utf-8")
+    _commit(repo, "despues de la ronda")
+    with pytest.raises(RoundMismatch, match=f"{ruta} is not a declaration of this pull request"):
+        from_round(r, "diff", "B", "full", repo)
+
+
+def test_a_declaration_that_was_already_on_the_target_does_not_move_head_quietly(
+    repo: Path, informe: Path,
+):
+    _declarar_plan(repo)
+    base = _commit(repo, "plan en main")
+    git(repo, "checkout", "-q", "-b", "trabajo")
+    (repo / "b.py").write_text("y = 2\n", encoding="utf-8")
+    _commit(repo, "codigo")
+    r = _resultado_del_pr(repo, informe, base)
+    plan = json.loads(PLAN_DEL_PR.read_text(encoding="utf-8"))
+    plan["findings"][0]["description"] += " Editado en el PR."
+    _declarar_plan(repo, plan)
+    _commit(repo, "edita una declaracion ajena")
+    with pytest.raises(RoundMismatch, match="is not a declaration of this pull request"):
+        from_round(r, "diff", "B", "full", repo)
+
+
+def test_an_earlier_result_delivered_no_commitment(repo: Path, informe: Path, pr: str):
+    _declarar_plan(repo)
+    _commit(repo, "plan")
+    r = _resultado_del_pr(repo, informe, pr, result_version="disensor/round-result/v6")
+    for clave in ("evidence_directory", "commitments", "commitment_diagnostics"):
+        del r["observed"][clave]
+    a = from_round(r, "diff", "B", "full", repo, directory=".residue")
+    assert _seguimiento(a) == [(f"h{n}", "not_delivered") for n in (1, 2, 3, 4)]
+
+
+def test_the_minimized_profile_preloads_no_text_it_does_not_admit(repo: Path, informe: Path, pr: str):
+    from disensor.commitments import commitments_of
+
+    plan, relativa = _declarar_plan(repo)
+    _commit(repo, "plan")
+    entregados, _ = commitments_of(plan, relativa)
+    r = _resultado_del_pr(repo, informe, pr, entregados[:2])
+    a = from_round(r, "diff", "B", "minimized", repo)
+    recibidos, tardios = _items_de_compromisos(a)
+    assert recibidos["description"].startswith("FILL_IN") and "minimized profile does not admit" in recibidos["description"]
+    assert "description" not in tardios
+
+
+def test_without_plans_in_the_pull_request_nothing_is_preloaded(repo: Path, informe: Path, pr: str):
+    (repo / "b.py").write_text("y = 2\n", encoding="utf-8")
+    _commit(repo, "codigo")
+    a = from_round(_resultado_del_pr(repo, informe, pr), "diff", "B", "full", repo)
+    assert "plan_followups" not in a
+    assert _items_de_compromisos(a) == []
+
+
+def test_a_plan_that_does_not_validate_at_head_is_said(repo: Path, informe: Path, pr: str, capsys):
+    (repo / ".residue").mkdir()
+    (repo / ".residue" / "1a2b3c4d-0000-4000-8000-000000000000.json").write_text('{"schema": 1}', encoding="utf-8")
+    _commit(repo, "algo bajo la evidencia")
+    a = from_round(_resultado_del_pr(repo, informe, pr), "diff", "B", "full", repo)
+    assert "plan_followups" not in a
+    assert "no commitment of it is preloaded" in capsys.readouterr().out
+
+
+def _sin_generador(a: dict) -> dict:
+    a["actors"]["generator"]["model"] = "claude-opus-5-5"
+    return a
+
+
+def test_what_was_not_delivered_validates_as_preloaded_and_needs_a_lead_at_level_a(
+    repo: Path, informe: Path, pr: str,
+):
+    from disensor.rules import validate_artifact
+
+    (repo / "b.py").write_text("y = 2\n", encoding="utf-8")
+    _commit(repo, "codigo")
+    r = _resultado_del_pr(repo, informe, pr)
+    _declarar_plan(repo)
+    _commit(repo, "plan tardio")
+    assert validate_artifact(_sin_generador(from_round(r, "diff", "B", "full", repo))) == []
+    nivel_a = validate_artifact(_sin_generador(from_round(r, "diff", "A", "full", repo)))
+    assert nivel_a and all(e.startswith("[R5]") for e in nivel_a), nivel_a
+
+
+def test_a_received_commitment_has_to_be_answered_before_it_validates(repo: Path, informe: Path, pr: str):
+    from disensor.commitments import commitments_of
+    from disensor.rules import validate_artifact
+
+    plan, relativa = _declarar_plan(repo)
+    _commit(repo, "plan")
+    entregados, _ = commitments_of(plan, relativa)
+    a = _sin_generador(from_round(_resultado_del_pr(repo, informe, pr, entregados), "diff", "B", "full", repo))
+    assert any(e.startswith("[R2]") for e in validate_artifact(a))
+
+    for fila in a["plan_followups"]:
+        fila["outcome"] = "confirmed"
+        del fila["cause"]
+    a["residue"] = {"declared_absence": True, "declaration": "La ronda confirmo los cuatro compromisos del plan."}
+    assert validate_artifact(a) == []
+
+
+def test_new_says_how_many_commitments_it_preloaded(
+    repo: Path, informe: Path, pr: str, tmp_path_factory, monkeypatch, capsys,
+):
+    afuera = tmp_path_factory.mktemp("afuera")
+    (repo / "b.py").write_text("y = 2\n", encoding="utf-8")
+    _commit(repo, "codigo")
+    resultado = afuera / "resultado.json"
+    resultado.write_text(json.dumps(_resultado_del_pr(repo, informe, pr)), encoding="utf-8")
+    _declarar_plan(repo)
+    _commit(repo, "plan tardio")
+    monkeypatch.chdir(repo)
+    args = build_parser().parse_args(["new", "--round", str(resultado), "--gate", "diff",
+                                      "--directory", str(afuera / "salida")])
+    assert args.func(args) == 0
+    assert "Preloaded 4 commitment(s) of the plans of this pull request" in capsys.readouterr().out

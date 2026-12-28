@@ -21,6 +21,84 @@ scrutiny instead of reading as a seal of quality. A CLI validates it, and a CI
 gate stops the pull request when the change calls for a record and the record
 is missing, generic, or does not match the change the pull request makes.
 
+The limit, said once: the machine checks the shape and the coherence of the
+record, not whether it is true. A made-up declaration with the right shape
+passes, and human sampling is the only thing that catches it.
+
+## Quick start
+
+The usual path goes through your coding agent: a few steps are yours, once,
+and after that the agent closes each change. It needs a git repository with a
+branch to review and a second assistant on this machine to act as the
+reviewer: the example registers Codex, and `disensor reviewer suggest` lists
+what yours has. With a single assistant there is a declarable degraded mode,
+in [The orchestrated round](#the-orchestrated-round).
+
+What is yours, once:
+
+```bash
+pip install disensor
+disensor init --no-workflow          # config, CLAUDE.md and skill; nothing under .github/
+git add .claude .gitignore CLAUDE.md disensor.config.json && git commit -m disensor-init
+
+disensor reviewer add codex --model <model> --yes   # once per machine, with a model your account runs
+disensor reviewer login codex        # once per machine: the isolated home of the reviewer signs in
+disensor reviewer consent codex      # once per repository, as its owner: the material may leave the machine
+```
+
+Then, when a change is ready, ask your agent to close it. Claude Code learns
+when and how from the instruction and the skill that `init` wrote; any other
+agent gets the same runbook from `disensor guide`. The runbook has the agent
+run the round, check every finding against the code, run the round again if it
+changed anything, fill the declaration until `disensor validate` accepts it,
+commit it apart from the code and get the local gate green, which writes the
+report. It also tells the agent to stop and ask you when a risk needs an owner,
+when a finding stays escalated, when a reviewer needs your approval, when the
+consent is missing or when the tree changed during the round, and never to give
+the consent itself. Then open the report:
+
+```bash
+disensor report --open
+```
+
+It opens in the browser, with what the round left open first and the coverage
+in grey. What stays yours is the pull request: its body tells the whole event,
+and you are the human arbiter who reads it. This repository carries its own
+declarations, so `disensor report --open` on a clone of it shows a real report,
+and [disensor.dev/demo](https://disensor.dev/demo/) walks through a finished
+round without installing anything.
+
+<details>
+<summary>What the agent runs, if you would rather drive it yourself</summary>
+
+```bash
+disensor round --gate diff --generator-family anthropic --generator-model <your-model> --base main --head HEAD --result ../result.json
+disensor new --gate diff --level B --round ../result.json
+# fill in what the template left as FILL_IN; `disensor guide` says how
+disensor validate .residue/<id>.json
+git add .residue && git commit -m residue-declaration
+disensor gate --no-comment --base main --head HEAD   # what CI will run; green writes the report
+disensor report --open
+```
+
+The two commits are part of the path: the round reviews commits and asks for a
+clean tree, and the gate reads the declaration from a commit, not from the
+working tree. The manual round, the hashes and the rest of the commands are in
+[Command reference](#command-reference).
+
+</details>
+
+Three things here can be checked instead of believed. This repository goes
+through its own gate: its pull requests carry their declarations under
+[`.residue/`](https://github.com/NicolasRocchia/disensor/tree/main/.residue), and [CI](https://github.com/NicolasRocchia/disensor/blob/main/.github/workflows/disensor.yml) runs this Action on them. An external
+reader cloned the v0.9.4 tag and ran both implementations cold, 89 vectors and
+28 ordinality cases with zero divergences
+([message of 31 August 2026 on the W3C public-agent-conformance list](https://lists.w3.org/Archives/Public/public-agent-conformance/2026Aug/0006.html));
+that is one reader's run, not an endorsement by the group. And the method is
+published with a DOI, [10.5281/zenodo.21633495](https://doi.org/10.5281/zenodo.21633495).
+
+## The method
+
 The method behind it is **controlled disagreement**: one model generates, a
 model from another family attacks, the generator verifies every finding, and
 the cycle ends when each finding has been resolved, refuted with evidence, or
@@ -39,13 +117,16 @@ An excerpt of a real event of this repository, from
 [`.residue/27089d19-ee91-4c6c-b517-63b9627969e0.json`](https://github.com/NicolasRocchia/disensor/blob/main/.residue/27089d19-ee91-4c6c-b517-63b9627969e0.json),
 the declaration of [#101](https://github.com/NicolasRocchia/disensor/pull/101).
 Every value shown is the file's own, in its order, and a test fails if the two
-diverge. A change generated by an Anthropic model went through twelve runs of
-an OpenAI reviewer, which returned nineteen findings: eighteen were
-incorporated and one was refuted with evidence. Below are the reviewer entry
-of one of those runs, the two findings that came out of it, and the residue
-item one of them left. The keys and the enumerated values are the contract and
-read the same in every language; the prose inside is in Spanish because the
-people behind this repository write in Spanish.
+diverge. It is an event from September 2026 under `residue/v0.4`: a new
+declaration states `residue/v0.5`, which is what `disensor new` writes, and
+the gate rejects one that states an older version (G9). A change generated by
+an Anthropic model went through twelve runs of an OpenAI reviewer, which
+returned nineteen findings: eighteen were incorporated and one was refuted with
+evidence. Below are the reviewer entry of one of those runs, the two findings
+that came out of it, and the residue item one of them left. The keys and the
+enumerated values are the contract and read the same in every language; the
+prose inside is in Spanish because the people behind this repository write in
+Spanish.
 
 <!-- example-from: .residue/27089d19-ee91-4c6c-b517-63b9627969e0.json -->
 ```json
@@ -161,16 +242,18 @@ field-by-field guide is `disensor guide`.
 
 ## What is here
 
-- `spec/residue.schema.json`: the artifact schema (JSON Schema 2020-12), version residue/v0.4. Superseded versions keep their own frozen resource next to it.
+- `spec/residue.schema.json`: the artifact schema (JSON Schema 2020-12), version residue/v0.5. Superseded versions keep their own frozen resource next to it.
 - `spec/examples/`: three example artifacts, including a real anonymised event and the minimized profile with no free text.
-- `src/disensor/`: Python package with the validator (rules R0 to R13), the CI gate (checks G1 to G9), the PR comment rendering, the HTML residue report (`report`), artifact and repository scaffolding (`init`), and the packaged filling guide (`GUIDE.md`).
+- `src/disensor/`: Python package with the validator (rules R0 to R16), the CI gate (checks G1 to G10), the PR comment rendering, the HTML residue report (`report`), artifact and repository scaffolding (`init`), and the packaged filling guide (`GUIDE.md`).
 - `action.yml`: composite GitHub Action, ready to use.
 - `docs/integracion-claude-code.md` (Spanish only): how the real flow (Claude Code plus a reviewer from another family) emits the artifact at the close of each event.
 - `docs/antecedentes.md` (Spanish only): where the method sits relative to the literature (residual doubt and defeaters, design rationale and its capture bottleneck, multi-agent adversarial review, governance runtimes, supply chain provenance), with the verification status of each reference.
 
-## Quick start
+## Command reference
 
-The package is installed once (globally); each repository is initialised once:
+Every command in one place, with both ways of running the round: orchestrated
+(`round`, then `new --round`) and by hand (`prompt` or `pack`, then `new`). The
+package is installed once (globally); each repository is initialised once:
 
 ```bash
 pip install disensor        # or pipx install disensor, recommended for CLIs
@@ -185,7 +268,7 @@ disensor new --gate diff --level B --round ../result.json   # declaration from t
 disensor prompt --gate diff            # the adversarial brief, to hand to a reviewer from another family
 disensor pack --gate diff --base main --head HEAD          # the full package, if you drive the round yourself
 disensor new --gate diff --level B     # template prefilled in .residue/
-disensor validate .residue/<id>.json   # schema + rules R0 to R13
+disensor validate .residue/<id>.json   # schema + rules R0 to R16
 disensor gate --no-comment --base main --head HEAD   # what CI will run, locally; green writes the report
 disensor report --open                 # the residue report, in the system browser
 
@@ -212,7 +295,11 @@ disensor prompt --gate diff          # the brief, to the reviewer from another f
 disensor new --gate diff --level B   # and you fill the declaration with what happened
 disensor validate .residue/<id>.json
 disensor gate --no-comment --base <base-sha> --head HEAD
+disensor report --open               # the residue report the green gate just wrote
 ```
+
+A green gate writes `informe-residuo.html` at the repository root on its own;
+`disensor report --open` writes it again and opens it in the browser.
 
 Only when you want it to **enforce** do you run the full `disensor init` (which
 writes the workflow) and apply the deployment requirements below. Before that it
@@ -227,10 +314,13 @@ travels with the code, in a versioned file), the event-close section in
 `CLAUDE.md`, the Claude Code skill with the event runbook
 (`.claude/skills/disensor/SKILL.md`, loaded on demand at the close of each
 round) and the gate workflow; whatever already exists is respected and reported.
-The principle is that after `pip install disensor` and `disensor init` the user
-touches nothing by hand: Claude knows when (CLAUDE.md) and how (the skill), any
-other agent gets the same from `disensor guide`, which prints that runbook and
-the filling guide, and CI enforces the result.
+The principle is that after `pip install disensor`, `disensor init` and the
+once-only steps that are the owner's (approving the reviewer, its login when it
+has one, the consent), the round and the declaration are the agent's: Claude
+knows when (CLAUDE.md) and how (the skill), any other agent gets the same from
+`disensor guide`, which prints that runbook and the filling guide, and CI
+enforces the result. You come back where a decision is yours, such as accepting
+a risk, and at the pull request.
 Resulting config:
 
 ```json
@@ -243,7 +333,12 @@ Resulting config:
 And the workflow (see `docs/ejemplo-workflow.yml`):
 
 ```yaml
-on: pull_request
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+concurrency:
+  group: disensor-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 permissions:
   contents: read
   pull-requests: write
@@ -251,10 +346,10 @@ jobs:
   gate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
-      - uses: NicolasRocchia/disensor@v0.14.0
+      - uses: NicolasRocchia/disensor@v0.19.0
 ```
 
 The gate validates the declarations **the PR adds**, applies the policy and
@@ -262,7 +357,27 @@ posts the result as a comment (updated in place on every push). Everything it
 decides comes from git objects in the `merge-base..head` range, never from the
 working tree: on a `pull_request` event the checkout leaves the synthetic merge
 commit while `head.sha` points at the real head, so reading from disk would
-classify one tree and validate another.
+classify one tree and validate another. The four `types` are there on purpose:
+with `edited`, changing the base of the PR runs the gate again, and without it
+the check stays green from the old base. Do not filter it with `if:`: a skipped
+job counts as passed for a required check.
+
+The base it judges is not the one in the event. A re-run reuses the event as it
+was, base included, so on a `pull_request` event the gate asks the GitHub API
+for the pull request as it is now and then for the tip of the branch it
+targets, and judges that tip. That takes `GITHUB_TOKEN` with
+`pull-requests: read` and `contents: read`, which the workflow `disensor init`
+writes grants and the Action passes; if the API cannot be read, refuses, or
+answers for another pull request or another branch, the gate exits with `6`,
+and if that tip is not in the checkout (the target moved after the fetch) it
+exits with `6` and asks for another run. With an explicit `--base` it asks
+nothing. Only a run on the current head updates the comment: the head is
+checked right before writing, and a run on an older head says so in its job
+summary and leaves the comment alone. The check and the write are two calls,
+so a push between them can still leave the comment one head behind; the
+required check is the verdict, not the comment. What has not been tested on
+GitHub is which check a required check counts when an older run is re-run after
+a newer one finished.
 
 ## The orchestrated round
 
@@ -310,7 +425,11 @@ or stores credentials, and it checks that home on disk before every attempt.
 and authorises nothing: the material of a repository leaves the machine only
 after the owner runs `disensor reviewer consent <id>` from that repository,
 and that consent covers that repository, that recipe and those executable
-bytes. An agent does not give it. The registry records how each consent was
+bytes. An agent does not give it. The catalogued `ollama` asks for it too: a
+model served on this machine sends nothing out, but `ollama run <model>:cloud`
+and an `OLLAMA_HOST` that points at another server do, and the runner cannot
+tell them apart from the command. Only an entry you register by hand with
+`--egress local` runs without consent, and that claim is yours. The registry records how each consent was
 given: when, with which disensor, and whether standard input and output were
 a terminal. The round prints that every time it uses the consent, its result
 carries it, `new --round` puts it in the declaration and the report shows it.
@@ -320,6 +439,46 @@ without winpty) looks like none, and whoever can write `~/.disensor` can
 write the record. What it buys is that a consent given from a script or from
 an agent's tool no longer leaves the same record as one a person typed
 ([#84](https://github.com/NicolasRocchia/disensor/issues/84)).
+
+**A reviewer that cannot run git still sees the change.** In a diff round the
+package names the range, and an agentic reviewer like `codex` reads it with git
+itself. A chat model cannot: handed only the range, it answers anyway, and the
+round would close on a change nobody saw
+([#152](https://github.com/NicolasRocchia/disensor/issues/152)). So each recipe
+says how it gets the material: `codex` is `agentic`; `ollama`, `claude`,
+`gemini` and any entry you register by hand are `inline`, and the diff travels
+inside their package, made with `git diff-tree` so your diff configuration does
+not change it, with its hash in the result and the declaration
+(`material_hash`). An entry of yours that does read the range is registered
+with `--material agentic`. A package with material inside (that diff, a plan,
+an architecture decision) has two limits, both checked before anything is sent.
+One is the model's context: a backend can cut a long prompt without saying so,
+as `ollama` does with its `num_ctx`, and the round cannot see the cut, so
+`ollama` and any entry of yours take no such package until you register them
+with `--max-inline-bytes N`, what fits in the model's context window with room
+for the answer. The other is the system's: a recipe that passes the package as
+an argument cannot exceed the command line (32 767 characters on Windows,
+quoting included), and on Windows a `.cmd` or `.bat` launcher never gets it,
+because cmd.exe cuts an argument at its first line break. A reviewer that does
+not fit is skipped and the chain moves on; if none fits, the round exits with
+`4` and says why.
+
+**What git shows as binary.** A file git shows as binary reaches the reviewer as
+one marker line, without its content. The package lists every such file of the
+range with the objects of both sides, so the reviewer can read them from the
+checkout with `git --no-replace-objects cat-file -p` or report them as a gap, and `disensor new
+--round` adds an `execution_gap` item with a `FILL_IN` that keeps the
+declaration from validating until someone says whether they were read. When git
+shows a file as binary and its first 8000 bytes hold no NUL, something other
+than its content decided it, such as the repository's own attributes (`-diff`,
+`binary`, a diff driver): then the diff travels inside the package for every
+reviewer, the agentic one included, made without the repository's attributes,
+which takes git 2.41 or later; with an older git the round and `pack` refuse and
+name the files. The command the agentic reviewer is given compares the two
+commits without recomputing the merge base, reads no replace refs, no external
+diff and no textconv, and a NUL in the diff travels escaped. Two
+things stay out of reach: of a file in Git LFS the range holds a pointer, and of
+a submodule a commit id, so the reviewer sees neither the content nor the code.
 
 **What runs alone, and where you come in.** The runner asks the policy whether a
 round is required at all (a change that only touches exempt paths does not spend
@@ -345,13 +504,24 @@ prose for a person; an integration reads the exit code.
 **What it costs, as measured.** Every declaration the runner prefills carries
 the reviewer's wall time (`reviewer_seconds`); the whole cycle
 (`extra_time_sec`) is timed by hand, and `token_cost` only when a CLI reports
-it. In this repository's corpus up to 2026-10-12, 12 declarations carry the
+it. The cycle includes the round, so `disensor validate` and the gate warn
+when `extra_time_sec` is less than `reviewer_seconds`. In this repository's
+corpus up to 2026-10-12, 12 declarations carry the
 reviewer's time: between 56 and 377 seconds, median 196, all of them with the
 same reviewer (Codex, `gpt-5.6-sol`) on this repository's own pull requests.
 6 carry the cycle: between 104 and 2272 seconds, median 662.5. None carries
 `token_cost`: no recipe in the catalogue reports tokens. These are dated counts
 from `.residue/`, not a total, and a test compares them with the declarations
 up to that date.
+
+**Plan and architecture rounds.** They review a document, not a range, and they
+still ask for a clean tree: the runner checks that the reviewer wrote nothing by
+comparing the tree before and after, so the plan is committed or kept outside
+the repository. Their criticality level comes from the configuration: the one at
+`--base` when it is given, the one at `HEAD` otherwise. At Level A the chain is
+cut down to cross-family reviewers with verified hardening before anything is
+spent. That filter saves a round; the control is still the rule on the
+declaration and the gate with the policy of the target.
 
 **When there is no second family.** The method wants a reviewer from another
 model family, and that is still what the policy demands at Level A. Below that,
@@ -439,7 +609,10 @@ path on the last line. It writes it only when git ignores the file (`disensor in
 `init --upgrade` add the line to `.gitignore`), because `disensor round` demands
 a clean tree. Best effort and never silent: a failure of the report never
 changes the verdict, and ends in a `[gate] report: FAILED` line. `--report-out`
-picks another destination and `--no-report` skips it. The command itself is
+picks another destination and `--no-report` skips it. The GitHub Action
+skips it: the runner is thrown away and nothing publishes the file, so a
+workflow that wants the page runs `disensor report` in a step of its own. The
+command itself is
 for the rest: the directory as it is on disk, a date range, another file.
 
 ```bash
@@ -449,7 +622,7 @@ disensor report --since 2026-09-01 --out /tmp/residuo.html   # recent ones only,
 
 ## What the gate enforces
 
-Per artifact (rules R0 to R13): coherence between findings and residue, counts
+Per artifact (rules R0 to R16): coherence between findings and residue, counts
 that add up, family decorrelation between generator and reviewer, mandatory
 material evidence in verifiable refutations (`text`, `link` or `hash`) against a
 verifiable target (`verification.against` other than `none`), mandatory human
@@ -460,7 +633,11 @@ also cover the coherence between declared independence and the families and
 models the declaration names (R4), the minimums of the degraded mode per level
 (R11) and its per-reviewer correlation residue (R12), and from this version the
 integrity of local identifiers: unique, and every reference to a reviewer
-resolves against the declared ones (R13).
+resolves against the declared ones (R13). From residue/v0.5 they also cover
+the commitments of a plan and the follow-up a diff declaration records of them
+(R14), an `other` execution gap, which has to say which one it is (R15), and
+the `date-time` fields, which have to be an RFC 3339 date-time with its zone
+(R16).
 
 Per artifact, against the PR: level equal to the repository's declared one (G2),
 Level A blocked while governance is not validated (G3), reviewer confinement
@@ -472,9 +649,10 @@ Per PR:
 
 - **G1**: if the PR touches paths that require review, it adds at least one valid declaration.
 - **G6, coverage**: every changed path is covered by a declaration whose gate the scope policy accepts for that path, and which **qualifies** for it, meaning the path did not change between the reviewed commit and the head. A stale declaration covers nothing.
-- **G7, integration witness**: some declaration saw the complete final tree. Path-by-path coverage is not enough: two side branches reviewed separately and later merged cover every path between them while nobody reviewed the integration.
-- **G8, evidence is append-only**: a PR cannot modify, delete or rename declarations that were already there, nor reuse an existing `event_id`.
-- **G9, new declarations state the current version**: a declaration the PR adds has to declare `residue/v0.4`. Superseded versions are still read so that history is not rewritten; that readability is not a permit to keep emitting under the weaker rules. The evidence plane applies the same criterion at ingestion.
+- **G7, integration witness**: some declaration saw the complete final tree. Path-by-path coverage is not enough: two side branches reviewed separately and later merged cover every path between them while nobody reviewed the integration. The witness has to have seen every path the scope policy demands a review for; a later change to a path the policy exempts does not unseat it.
+- **G8, evidence is append-only**: a PR cannot modify, delete or rename declarations that were already there, nor reuse an existing `event_id`. A declaration is a regular `.json` file directly under the evidence directory. Anything else placed there, a file in a subdirectory or a symlink included, enters as an ordinary change and is frozen like the rest, but it is never read as evidence: not when the PR adds it, and not afterwards.
+- **G9, new declarations state the current version**: a declaration the PR adds has to declare `residue/v0.5`. Superseded versions are still read so that history is not rewritten; that readability is not a permit to keep emitting under the weaker rules. The evidence plane applies the same criterion at ingestion.
+- **G10, plan follow-up**: from residue/v0.5, every commitment of a plan the PR declares (an `incorporated` finding of a full-profile plan that did not close in the plan itself) has a row with its current fingerprint in the `plan_followups` of a diff declaration that witnesses the PR, and every row names a commitment of this PR. Among witnesses, the negative outcome wins. Without a diff witness, the follow-up is noted as not evaluated. A PR that declares no plan pays nothing for it: no rows and no failures. It needs the git range, so the evidence plane, which validates one declaration at a time, does not apply it.
 
 The gate **fails closed**: if it cannot resolve the PR range, it does not go
 green. A compliance control that cannot decide does not approve.
@@ -539,10 +717,10 @@ This is a requirement, not a suggestion. The gate runs inside the workflow it
 audits, so there is a boundary no code of its own can cross and the platform has
 to resolve:
 
-- **Strict required check** (or merge queue) on `pull_request`, so that the check has to correspond to the latest head.
+- **Strict required check** on `pull_request`, so that the check has to correspond to the latest head. It also has to run again when the base of the PR changes, which is the `edited` type of the event, and its job carries no `if:`, `needs:` or `continue-on-error:`: a job skipped by a condition, or because a job it needs failed, counts as passed, and `continue-on-error` turns a failing gate green. An `edited` event made with a workflow's `GITHUB_TOKEN` starts no workflow, so automation that retargets pull requests has to do it with another identity, such as a GitHub App, or the gate does not run again. The merge queue is not supported: on a `merge_group` event the gate exits 6 and says so, because the range of a merge group can gather several pull requests and G5 to G7 would be judged over commits no pull request gate saw together. A queue that requires this check does not advance. If the branch protection also requires the branch to be up to date before merging, every "Update branch" merges the target into the pull request: the merge base moves, the reviewed commit is no longer part of the range, and the gate asks for another round even when the pull request's own diff did not change (G5). Without that requirement the check still has to pass on the latest head; with it, bring the branch up to date before the round and not after.
 - **CODEOWNERS** over the effective configuration path (it may not be called `disensor.config.json` if `--config` is used) and over `.github/workflows/`.
 - **Organisation ruleset or required workflow**, defined outside the audited repository.
-- **Pin the Action by SHA**, not by tag: a tag is movable and is not a root of trust. `disensor init` resolves the tag of the installed version to the commit it points at and writes the workflow already frozen; without network at init time the tag stays and `disensor pin` finishes the job. The command resolves annotated tags to the commit they wrap, never to the tag object, which is the classic trap of doing it by hand. This repository's documentation still uses the tag, because it documents which version corresponds; the frozen SHA is produced by whoever deploys.
+- **Pin the Action by SHA**, not by tag: a tag is movable and is not a root of trust. `disensor init` resolves the tag of the installed version to the commit it points at and writes the workflow already frozen; without network at init time the tag stays and `disensor pin` finishes the job. The command resolves annotated tags to the commit they wrap, never to the tag object, which is the classic trap of doing it by hand. This repository's documentation still uses the tag, because it documents which version corresponds; the frozen SHA is produced by whoever deploys. The `actions/checkout` step of that workflow is written pinned to a commit as well, since it runs in the same job before the gate; `disensor pin` does not move it and `init` does not rewrite a workflow that already exists, so keeping it current is the job of a Dependabot entry for `github-actions`. The SHA freezes what the Action installs too: its dependencies come from `requirements-action.txt`, a lock with the hash of every file, as wheels only and into a venv of its own, and disensor builds with the locked setuptools, so nothing is resolved at run time. The `python-version` input takes CPython 3.10 or later with a wheel for every locked dependency; today 3.13 free-threaded and 3.10 on Windows ARM have none. disensor is not left installed in the job's Python.
 - **Secret scanning with push protection** on the repository that hosts `.residue/`: evidence quotes real material and lives in git forever, and the validator checks shape, not meaning, so nothing of disensor's own will catch a pasted credential. Detection belongs to the platform; the remedy for a leaked secret is rotation, not deletion ([#14](https://github.com/NicolasRocchia/disensor/issues/14)).
 - **Bootstrap**: the first PR that adds the config and the workflow cannot make itself the root of trust. Initial activation is an administrative step, prior to the gate meaning anything.
 - **When the pin goes up**: the workflow sits in the non-relaxable floor, so raising the pin through a PR costs an adversarial round for a change whose correctness a `git rev-parse` verifies better than any model. The convention in this repository is that a new pin **travels in the next PR of real work**, with its declaration, rather than in a PR of its own. **Exception**: if the release fixes gate security or changes the schema version, the pin goes up immediately, because the window in which the repository judges itself with the previous version stops being harmless: an old gate does not know the new contract and rejects what the freshly published CLI emits. This is a convention, not a control: as long as the branch does not require pull requests with bypass disabled for administrators too, nothing prevents pushing the pin directly ([#17](https://github.com/NicolasRocchia/disensor/issues/17)).
@@ -570,10 +748,13 @@ run Python over a checkout of the repository can host it. It takes four things:
   be read from an older commit than the tip of the target.
 - **The whole history**, the equivalent of `fetch-depth: 0`: without it there
   is no merge base and the gate fails closed. In GitLab, `GIT_DEPTH: "0"`.
-- **`--no-comment`, and the verdict by exit code**: 0 is green, and 1 is red or
-  a gate that could not decide. The body the comment would carry goes to
-  stdout, and on a green verdict `--report-out <file>` writes the HTML report
-  where the CI can archive it.
+- **`--no-comment`, and the verdict by exit code**: 0 is green, 1 is red (the
+  gate judged the change and a check failed) and 6 is a gate that could not
+  decide (no range, a commit it cannot find, a shallow clone without the merge
+  base, a policy on the target it cannot read, or a crash). Both fail closed;
+  a 1 asks for work on the change and a 6 for work on the CI. The body the
+  comment would carry goes to stdout, and on a green verdict
+  `--report-out <file>` writes the HTML report where the CI can archive it.
 - **The same deployment requirements, under the names each platform gives
   them**: a required check that runs on the head of every change, the
   configuration and the pipeline definition owned outside the audited
@@ -686,7 +867,8 @@ things.
 exhausted, `5` tree modified during the round, `6` could not decide whether a
 round was required), and the three of them that `disensor round --check`
 answers with (`0` a round is required, `3` it is not, `6` it could not be
-decided); the subcommands and flags documented in this file; the four
+decided); those of `disensor gate` (`0` green, `1` red, `6` could not decide);
+the subcommands and flags documented in this file; the four
 inputs of the Action (`github-token`, `directory`, `config`, `python-version`);
 and the keys of `disensor.config.json`, which already fail closed on anything
 unknown. Breaking these needs a major.
@@ -712,15 +894,15 @@ can merge.
 
 ## Conformance between implementations
 
-`spec/vectors/` holds the conformance vectors, one suite per schema version: 11 artifacts for v0.2, 35 for v0.3 and 43 for v0.4, each with its expected
+`spec/vectors/` holds the conformance vectors, one suite per schema version: 11 artifacts for v0.2, 35 for v0.3, 43 for v0.4 and 96 for v0.5, each with its expected
 verdict (valid or not, and the rule labels that must fire). Every validator
 implementation has to pass them identically: the Python reference runs them in
 its suite (`tests/test_vectors.py`) and the TypeScript port of the evidence
 plane runs them with `npm run conformidad`. Labels are compared, not messages.
-The vectors are regenerated with `python -m disensor.vectors <directory>`. The generator produces the current schema version and refuses to write over a suite that declares another one: overwriting a historical suite would erase the only negative coverage those rules have. The runner fails if a known version has no vectors declaring it, because otherwise a version can be claimed as supported without anything checking it, which is exactly how v0.2 got here. `spec/version_ordinality.json` carries the other shared vectors: the form of a schema identifier and which rules reach which declaration, both verified by both implementations. In total, conformance runs 89 vectors across three suites plus 28 shared cases.
+The vectors are regenerated with `python -m disensor.vectors <directory>`. The generator produces the current schema version and refuses to write over a suite that declares another one: overwriting a historical suite would erase the only negative coverage those rules have. The runner fails if a known version has no vectors declaring it, because otherwise a version can be claimed as supported without anything checking it, which is exactly how v0.2 got here. `spec/version_ordinality.json` carries the other shared vectors: the form of a schema identifier and which rules reach which declaration, both verified by both implementations. In total, conformance runs 185 vectors across four suites plus 28 shared cases.
 
 Each vector is validated under the schema of the version it declares. The
-TypeScript port implements the rules of **v0.2, v0.3 and v0.4**, so the
+TypeScript port implements the rules of **v0.2 to v0.5**, so the
 two-independent-implementations claim covers the version the CLI emits. Handed a
 version it does not implement it says so and refuses, rather than returning a
 verdict without having run the rules that version added.
@@ -753,6 +935,7 @@ terminology you will find there:
 | lead_acceptance | aceptación de referente |
 | declared_absence / declaration | ausencia declarada / declaración |
 | metrics: counts, valid, false_positives | métricas: conteos, válidos, falsos positivos |
+| commitment, plan_followups, plan_origin | compromiso, seguimiento del plan, compromiso de origen |
 
 Migrating from v0.1: rename `.residuo/` to `.residue/`, the config keys
 (`nivel_criticidad` to `criticality_level`, `nivel_A_habilitado` to
@@ -827,6 +1010,30 @@ be undone.
 older release does not know that version. `disensor init --upgrade` moves the
 pin, or says so before you generate a declaration your own CI would reject.
 
+## Schema migration: residue/v0.4 to residue/v0.5
+
+Historical declarations do not change: a v0.4 declaration keeps validating
+under its own rules, and a v0.4 plan leaves no commitments. What changes is
+what a NEW declaration has to say.
+
+| What v0.5 adds | Why |
+|---|---|
+| A plan's `incorporated` finding is a commitment (R14) | A plan cannot verify a fix that has not been written, so `diff_gate` and `specific_test` fail there, and in the full profile the finding needs a `description`: without text there is nothing for the diff round to answer. |
+| `fix_verification.type: closed_in_plan` | The fix closed within the plan itself, with a `reference` that says where. Only in a plan, and only on an `incorporated` finding. |
+| `plan_followups`, `plan_origin` and `gap_reason: commitment_unanswered` | The diff declaration of the same pull request says what became of each commitment: confirmed, carried into a finding, or unanswered with its cause. G10 checks it against the plans of the pull request. Reviewing the plan stays optional: a pull request that declares no plan has no rows to write. |
+| `gap_reason: unobservable_before_release` and `reviewer_confinement` | Two causes that used to fall into `other`: what only the published release can show, and a reviewer confinement that held and kept something from running. |
+| An `other` execution gap says which one it is (R15) | A description of at least 10 characters besides whitespace in the full profile, and its `description_hash` in the minimized one, which admits no text. Promised in message 2026Sep/0002 of public-agent-conformance@w3.org. |
+| `created_at` and `lead_acceptance.date` are RFC 3339 date-times with their zone (R16) | The schema always said `format: date-time`, which in JSON Schema 2020-12 is an annotation nothing checked: `"ayer"` validated and the report had to guess the date. The check is arithmetic over the digits, the same in both implementations and with no optional package behind it; a leap second and year 0000 are refused: no date type holds the first and the one of Python does not hold the second. R16 entered v0.5 in 0.19.0, after 0.18.0 had started emitting it, so it is the one rule that reaches declarations already written: a v0.5 declaration whose date was edited by hand into something else stops validating. `disensor new` has always written the field itself, and v0.2 to v0.4 are not reached. |
+
+**How to migrate**: nothing, for what is already written. `disensor new` emits
+v0.5, and `new --round` preloads the follow-up of the plans from the round.
+
+**One rollout detail**: a CLI that emits v0.5 needs a gate that knows it, and
+the round result moves to `round-result/v7`, which an older disensor does not
+read. A v4 to v6 result is still read, and the commitments it could not carry
+are preloaded as `not_delivered`. `disensor init --upgrade` moves the pin of
+the gate.
+
 ## Migrating from v0.3 to v0.4 (package versions)
 
 The artifact schema does not change and already-versioned declarations remain
@@ -857,13 +1064,15 @@ it says.
 
 ## Status
 
-v0.14.0, on **residue/v0.4**. What each version changed is in
+v0.19.0, on **residue/v0.5**. What each version changed is in
 [CHANGELOG.md](https://github.com/NicolasRocchia/disensor/blob/main/CHANGELOG.md),
 newest first.
 
 The schema may change; each version from residue/v0.2 onwards is frozen under
 its own identifier, and a declaration keeps being validated under the rules
-that judged it when it was emitted. The Spanish-keyed residuo/v0.1 is
+that judged it when it was emitted. The one exception is R16, which entered
+residue/v0.5 after its first release (see the migration to v0.5). The
+Spanish-keyed residuo/v0.1 is
 recognised and refused with migration instructions, not validated. No version
 is committed to as the point where the schema stabilises: when there is a
 contract ratified as stable, it will be said here. Open decision: the

@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from disensor.branch import Coverage, branch_coverage
-from disensor.report import branch_of_directory, build_html, read_directory, Source
+from disensor.report import branch_of_directory, build_html, read_directory, read_tree, Source
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "spec" / "examples"
 DIFF = json.loads((EXAMPLES / "example_2_diff_gate.json").read_text(encoding="utf-8"))  # created 2026-07-15
@@ -229,6 +229,151 @@ def test_a_declaration_the_gate_rejects_on_its_own_checks_covers_nothing(repo):
     assert (c.merges, c.covered) == (2, 1)
     assert [row["oid"] for row in c.uncovered] == [wrong_level]
     assert c.uncovered[0]["declares"] and "[G2]" in c.uncovered[0]["reason"]
+
+
+def test_an_exempt_merge_is_still_judged_on_the_declarations_it_adds(repo):
+    """Que todas las rutas esten exentas no exime a la declaracion que el PR
+    agrega: el gate la valida igual y rechaza el PR si no pasa, y el recorrido
+    contaba ese merge como exento sin leerla (#205)."""
+    from disensor.gate import run_gate
+    repo.branch_merge("covered", "merge with a declaration", files={"src/b.py": "b"}, declare="full")
+
+    def docs_only(name: str, declaration) -> tuple[str, int]:
+        base = repo.git("rev-parse", "main")
+        repo.git("switch", "-q", "-c", name)
+        repo.write(f"docs/{name}.md", name)
+        code = repo.commit(f"{name}: docs", AFTER)
+        declaration(code)
+        head = repo.commit(f"{name}: declaration", AFTER)
+        verdict = run_gate(".residue", "disensor.config.json", base, head, repo.path, post=False, report=False)
+        repo.git("switch", "-q", "main")
+        repo.git("merge", "-q", "--no-ff", "-m", f"merge {name}", name, date=AFTER)
+        return repo.git("rev-parse", "HEAD"), verdict
+
+    _valid, verdict = docs_only("exempt-declared", lambda code: repo.artifact(code, name="ok"))
+    assert verdict == 0
+    wrong_level, verdict = docs_only("exempt-level-c", lambda code: repo.artifact(code, name="c", level="C"))
+    assert verdict == 1
+    not_json, verdict = docs_only("exempt-not-json", lambda code: repo.write(
+        ".residue/99999999-1a2b-4c3d-8e5f-6a7b8c9d0e1f.json", "{ this is not valid json"))
+    assert verdict == 1
+
+    c = coverage_of(repo)
+    assert c.error is None
+    assert (c.covered, c.exempt) == (1, 1)
+    assert [row["oid"] for row in c.uncovered] == [not_json, wrong_level]
+    by_oid = {row["oid"]: row for row in c.uncovered}
+    assert by_oid[wrong_level]["code"] == "all_exempt" and "[G2]" in by_oid[wrong_level]["reason"]
+    assert by_oid[wrong_level]["declares"] and by_oid[wrong_level]["demanding"] == 0
+    assert "invalid JSON" in by_oid[not_json]["reason"]
+
+
+def test_a_declaration_the_gate_rejects_fails_the_merge_even_next_to_one_that_covers_it(repo):
+    """El gate rechaza el PR por cualquier declaracion que no admite, no solo
+    cuando falta cobertura: con otra declaracion valida que cubria el cambio,
+    el recorrido contaba el merge como cubierto (#205)."""
+    from disensor.gate import run_gate
+    repo.branch_merge("covered", "merge with a declaration", files={"src/b.py": "b"}, declare="full")
+    base = repo.git("rev-parse", "main")
+    repo.git("switch", "-q", "-c", "two")
+    repo.write("src/two.py", "two")
+    code = repo.commit("two: code", AFTER)
+    repo.artifact(code, name="good")
+    repo.artifact(code, name="level-c", level="C")
+    head = repo.commit("two: a declaration that covers and one at another level", AFTER)
+    assert run_gate(".residue", "disensor.config.json", base, head, repo.path, post=False, report=False) == 1
+    repo.git("switch", "-q", "main")
+    repo.git("merge", "-q", "--no-ff", "-m", "merge two", "two", date=AFTER)
+    merged = repo.git("rev-parse", "HEAD")
+    c = coverage_of(repo)
+    assert (c.merges, c.covered) == (2, 1)
+    assert [row["oid"] for row in c.uncovered] == [merged]
+    assert "[G2]" in c.uncovered[0]["reason"]
+
+
+def test_a_file_in_a_subdirectory_of_the_evidence_is_not_a_record_the_walk_has_to_read(repo):
+    """La misma lectura que el gate: un `.json` en un subdirectorio de la
+    evidencia entro como cambio ordinario y no es historia. Si no parsea, no
+    deja sin cobertura a los merges que vienen despues (#204)."""
+    repo.branch_merge("covered", "merge with a declaration", files={"src/b.py": "b"}, declare="full")
+    repo.write(".residue/sub/notes.json", "{ this is not valid json")
+    repo.commit("a file under a subdirectory of the evidence", AFTER)
+    repo.branch_merge("after", "merge with a declaration, after the file", files={"src/c.py": "c"}, declare="full")
+    c = coverage_of(repo)
+    assert c.error is None
+    assert (c.merges, c.covered, c.uncovered) == (2, 2, [])
+
+
+def test_an_exempt_merge_without_a_declaration_is_still_judged_on_the_history_it_lands_on(repo):
+    """El gate lee la historia de la punta del destino en todos los PR, tambien
+    en el que solo toca rutas exentas y no agrega declaraciones, y lo rechaza si
+    un archivo no se puede leer. El recorrido lo contaba como exento (#230)."""
+    from disensor.gate import run_gate
+    repo.branch_merge("covered", "merge with a declaration", files={"src/b.py": "b"}, declare="full")
+    clean = repo.branch_merge("docs-before", "merge of docs only", files={"docs/a.md": "a"})
+    repo.write(".residue/legacy.json", "{ this is not valid json")
+    base = repo.commit("a file that does not parse, straight under the evidence", AFTER)
+    repo.git("switch", "-q", "-c", "docs-after")
+    repo.write("docs/b.md", "b")
+    head = repo.commit("docs-after: docs", AFTER)
+    assert run_gate(".residue", "disensor.config.json", base, head, repo.path, post=False, report=False) == 1
+    repo.git("switch", "-q", "main")
+    repo.git("merge", "-q", "--no-ff", "-m", "merge of docs only, after the file", "docs-after", date=AFTER)
+    after = repo.git("rev-parse", "HEAD")
+    c = coverage_of(repo)
+    assert c.error is None
+    assert (c.covered, c.exempt) == (1, 1)
+    assert [row["oid"] for row in c.uncovered] == [after] and clean != after
+    row = c.uncovered[0]
+    assert row["code"] == "all_exempt" and not row["declares"]
+    assert "[G8]" in row["reason"] and "legacy.json" in row["reason"]
+
+
+def test_a_symlink_named_like_a_declaration_is_not_a_record_the_walk_has_to_read(repo):
+    """La misma lectura que el gate, lugar y tipo: un symlink bajo la evidencia
+    entro como cambio ordinario y no es historia. No deja sin cobertura a los
+    merges que vienen despues (#231)."""
+    repo.branch_merge("covered", "merge with a declaration", files={"src/b.py": "b"}, declare="full")
+    target = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=repo.path, input=b"../src/app.py",
+                            capture_output=True, check=True).stdout.decode("ascii").strip()
+    repo.git("update-index", "--add", "--cacheinfo", f"120000,{target},.residue/link.json")
+    repo.git("commit", "-q", "-m", "a symlink named like a declaration", date=AFTER)
+    repo.git("checkout", "-q", "--", ".residue/link.json")
+    repo.branch_merge("after", "merge with a declaration, after the symlink", files={"src/c.py": "c"}, declare="full")
+    assert repo.git("ls-tree", "main", "--", ".residue/link.json").split()[0] == "120000"
+    c = coverage_of(repo)
+    assert c.error is None
+    assert (c.merges, c.covered, c.uncovered) == (2, 2, [])
+
+
+def symlink_holding_a_declaration(repo: Repo) -> str:
+    """Commits on main a symlink under the evidence whose blob is a valid declaration. Returns its path."""
+    path = repo.artifact(repo.git("rev-parse", "main"), name="linked")
+    blob = repo.git("hash-object", "-w", "--", path)
+    (repo.path / path).unlink()
+    repo.git("update-index", "--add", "--cacheinfo", f"120000,{blob},{path}")
+    repo.git("commit", "-q", "-m", "a symlink whose target text is a declaration", date=AFTER)
+    assert repo.git("ls-tree", "main", "--", path).split()[0] == "120000"
+    return path
+
+
+def test_a_symlink_holding_a_declaration_is_evidence_for_neither_the_panel_nor_the_report(repo):
+    """Git entrega el blob de un symlink como cualquier otro, y el texto de su
+    destino puede ser una declaracion valida. El gate no lo admite como
+    evidencia, asi que ni el panel lo cuenta ni el informe lo muestra."""
+    repo.branch_merge("covered", "merge with a declaration", files={"src/b.py": "b"}, declare="full")
+    symlink_holding_a_declaration(repo)
+    c = coverage_of(repo)
+    assert c.error is None
+    assert (c.declarations, c.invalid) == (1, 0)
+    declarations, unreadable = read_tree(repo.git("rev-parse", "main"), ".residue", repo.path)
+    assert len(declarations) == 1 and unreadable == []
+
+
+def test_a_symlink_holding_a_declaration_is_no_declaration_at_the_tip(repo):
+    symlink_holding_a_declaration(repo)
+    c = coverage_of(repo)
+    assert c.error is not None and "no valid declaration at the tip" in c.error
 
 
 def test_an_event_id_recorded_on_the_target_after_the_branch_was_created_is_taken(repo):
